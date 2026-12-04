@@ -1,0 +1,39 @@
+[package]
+name = "ac-worker"
+description = "Worker nativo de AgentCompanion: OCR (oar-ocr/ONNX Runtime), PDF (pdfium) y traducción (CTranslate2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "ac-worker"
+path = "src/main.rs"
+
+[features]
+default = []
+# Traducción offline con CTranslate2 (compila C++ con CMake; ver `cargo xtask build-worker`, que la activa
+# junto con `+crt-static`). Sin ella, el rol `mt` responde con error "mt_unavailable".
+mt-ct2 = ["dep:ct2rs"]
+
+[dependencies]
+ac-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+# --- Nativos: versiones fijadas con "=" (APIs RC / cambian a menudo) ---
+# ort: la misma versión que exige oar-ocr 0.11.2; ORT se carga por ruta absoluta (load-dynamic),
+# nunca se descarga ni se enlaza en compilación (sin download-binaries / copy-dylibs).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+oar-ocr = { version = "=0.11.2", default-features = false, features = ["simd"] }
+pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "image_025", "thread_safe"] }
+ct2rs = { version = "=0.11.4", default-features = false, features = ["sentencepiece", "ruy"], optional = true }
+
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
+imageproc = { version = "0.27", default-features = false }
+ab_glyph = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

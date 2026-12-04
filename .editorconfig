@@ -1,0 +1,29 @@
+# https://editorconfig.org
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.rs]
+max_line_length = 120
+
+[*.{ts,tsx,js,mjs,cjs,svelte,json,jsonc,css,html,yml,yaml,hbs}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.{ps1,bat,cmd}]
+end_of_line = crlf
+
+[*.{wxs,wxi,wxl}]
+end_of_line = crlf
+indent_size = 2
+
+[Makefile]
+indent_style = tab

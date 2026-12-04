@@ -1,0 +1,3 @@
+# Alias de tareas del repositorio: `cargo xtask fetch | build-worker | selftest`.
+[alias]
+xtask = "run -p xtask --"

@@ -1,0 +1,431 @@
+//! Configuración tipada y versionada.
+//!
+//! - Todos los campos tienen `#[serde(default)]`: una clave ausente nunca invalida el archivo.
+//! - Las claves desconocidas se conservan (`extra`) para no perder datos de versiones futuras.
+//! - `schema_version` permite migraciones paso a paso; antes de migrar se guarda una copia `.bak`.
+//! - La escritura es atómica ([`crate::fsx::write_atomic`]).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Versión actual del esquema de configuración.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Idioma de la interfaz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLanguage {
+    #[default]
+    Es,
+    En,
+}
+
+/// Atajos globales (sintaxis de acelerador: `Ctrl+Alt+N`). Cadena vacía = desactivado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Hotkeys {
+    pub clipnotes: String,
+    pub translate_selection: String,
+    pub translator: String,
+    pub screen_ocr: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            clipnotes: "Ctrl+Alt+N".into(),
+            translate_selection: "Ctrl+Alt+T".into(),
+            translator: "Ctrl+Alt+Shift+T".into(),
+            screen_ocr: "Ctrl+Alt+O".into(),
+        }
+    }
+}
+
+/// Opciones generales.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GeneralSettings {
+    pub ui_language: UiLanguage,
+    pub autostart: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            ui_language: UiLanguage::Es,
+            autostart: false,
+        }
+    }
+}
+
+/// Opciones de ClipNotes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClipNotesSettings {
+    /// Carpeta raíz de snippets; `None` = sin configurar.
+    pub root: Option<PathBuf>,
+    /// Ocultar extensiones en la lista.
+    pub strip_extensions: bool,
+    pub always_on_top: bool,
+    pub window_width: u32,
+    pub window_height: u32,
+    /// Extensiones consideradas notas (minúsculas, sin punto).
+    pub extensions: Vec<String>,
+}
+
+impl Default for ClipNotesSettings {
+    fn default() -> Self {
+        Self {
+            root: None,
+            strip_extensions: true,
+            always_on_top: true,
+            window_width: 360,
+            window_height: 450,
+            extensions: default_note_extensions(),
+        }
+    }
+}
+
+/// Lista de extensiones de ClipNotes heredada de la versión Electron (`main.js:188`).
+pub fn default_note_extensions() -> Vec<String> {
+    [
+        "txt", "md", "json", "xml", "html", "css", "js", "ts", "py", "java", "c", "cpp", "h", "yaml", "yml", "ini",
+        "cfg", "conf", "log", "csv", "env", "sh", "bat", "ps1", "sql", "rb", "php", "go", "rs", "toml",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Motor de traducción online opcional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OnlineEngine {
+    #[default]
+    None,
+    Deepl,
+    Azure,
+}
+
+/// Opciones del traductor. Las claves de API NO se guardan aquí (van al Credential Manager).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TranslatorSettings {
+    /// Código ISO 639-1 o `auto`.
+    pub source_lang: String,
+    pub target_lang: String,
+    pub online_engine: OnlineEngine,
+    /// Región de Azure Translator (p. ej. `westeurope`).
+    pub azure_region: String,
+    /// Copiar automáticamente el resultado.
+    pub auto_copy: bool,
+    pub history_size: u32,
+    /// Términos que nunca se traducen (nombres de buques, códigos…).
+    pub protected_terms: Vec<String>,
+}
+
+impl Default for TranslatorSettings {
+    fn default() -> Self {
+        Self {
+            source_lang: "auto".into(),
+            target_lang: "en".into(),
+            online_engine: OnlineEngine::None,
+            azure_region: String::new(),
+            auto_copy: false,
+            history_size: 50,
+            protected_terms: Vec::new(),
+        }
+    }
+}
+
+/// Política de nombre de salida del convertidor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputNaming {
+    /// `informe.md`; si colisiona, `informe.pdf.md`; si aún colisiona, `informe.pdf (2).md`.
+    #[default]
+    StemThenFullName,
+    /// Siempre `informe.pdf.md`.
+    FullName,
+}
+
+/// Opciones del convertidor a Markdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConverterSettings {
+    pub output_dir: Option<PathBuf>,
+    pub ocr_enabled: bool,
+    pub ocr_embedded_images: bool,
+    pub recursive: bool,
+    pub overwrite: bool,
+    pub naming: OutputNaming,
+}
+
+impl Default for ConverterSettings {
+    fn default() -> Self {
+        Self {
+            output_dir: None,
+            ocr_enabled: true,
+            ocr_embedded_images: true,
+            recursive: false,
+            overwrite: false,
+            naming: OutputNaming::StemThenFullName,
+        }
+    }
+}
+
+/// Modo del extractor de pantalla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenOcrMode {
+    /// Windows.Media.Ocr (rápido) con caída a Paddle si no hay idioma instalado.
+    #[default]
+    Fast,
+    /// PaddleOCR (preciso).
+    Accurate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScreenOcrSettings {
+    pub mode: ScreenOcrMode,
+}
+
+/// Configuración completa.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub schema_version: u32,
+    pub general: GeneralSettings,
+    pub hotkeys: Hotkeys,
+    pub clipnotes: ClipNotesSettings,
+    pub translator: TranslatorSettings,
+    pub converter: ConverterSettings,
+    pub screen_ocr: ScreenOcrSettings,
+    /// Indica si ya se intentó importar la configuración de ClipNotes (Electron).
+    pub legacy_imported: bool,
+    /// Claves desconocidas (versiones futuras), conservadas al guardar.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            general: Default::default(),
+            hotkeys: Default::default(),
+            clipnotes: Default::default(),
+            translator: Default::default(),
+            converter: Default::default(),
+            screen_ocr: Default::default(),
+            legacy_imported: false,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// Resultado de cargar la configuración.
+#[derive(Debug)]
+pub struct LoadOutcome {
+    pub settings: Settings,
+    /// El archivo no existía (primer arranque).
+    pub created: bool,
+    /// El archivo estaba corrupto y se apartó como `.corrupt`.
+    pub recovered_from_corruption: bool,
+    pub migrated_from: Option<u32>,
+}
+
+/// Aplica las migraciones necesarias sobre el JSON crudo. Cada paso eleva la versión en 1.
+fn migrate(mut value: serde_json::Value) -> (serde_json::Value, Option<u32>) {
+    let from = value.get("schemaVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if from >= SCHEMA_VERSION {
+        return (value, None);
+    }
+    let mut v = from;
+    while v < SCHEMA_VERSION {
+        #[allow(clippy::single_match)]
+        match v {
+            // 0 → 1: archivo sin versión (no hay datos previos que transformar).
+            0 => {}
+            _ => {}
+        }
+        v += 1;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("schemaVersion".into(), serde_json::Value::from(SCHEMA_VERSION));
+    }
+    (value, Some(from))
+}
+
+/// Carga la configuración desde `path`. Nunca falla por contenido inválido: lo aparta y usa valores por defecto.
+pub fn load(path: &Path) -> Result<LoadOutcome> {
+    let raw = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadOutcome {
+                settings: Settings::default(),
+                created: true,
+                recovered_from_corruption: false,
+                migrated_from: None,
+            });
+        }
+        Err(e) => return Err(e).with_context(|| format!("no se pudo leer {}", path.display())),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(v @ serde_json::Value::Object(_)) => v,
+        _ => {
+            let bad = path.with_extension("json.corrupt");
+            let _ = std::fs::rename(path, &bad);
+            tracing::warn!(file = %path.display(), "configuración corrupta; apartada en {}", bad.display());
+            return Ok(LoadOutcome {
+                settings: Settings::default(),
+                created: false,
+                recovered_from_corruption: true,
+                migrated_from: None,
+            });
+        }
+    };
+    let (value, migrated_from) = migrate(value);
+    if migrated_from.is_some() {
+        let _ = std::fs::write(
+            path.with_extension(format!("json.v{}.bak", migrated_from.unwrap_or(0))),
+            &raw,
+        );
+    }
+    let settings: Settings = serde_json::from_value(value).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "configuración con tipos inválidos; se usan valores por defecto");
+        Settings::default()
+    });
+    Ok(LoadOutcome {
+        settings,
+        created: false,
+        recovered_from_corruption: false,
+        migrated_from,
+    })
+}
+
+/// Guarda la configuración de forma atómica.
+pub fn save(path: &Path, settings: &Settings) -> Result<()> {
+    let json = serde_json::to_vec_pretty(settings)?;
+    crate::fsx::write_atomic(path, &json)
+}
+
+/// Almacén compartido (hilo-seguro) con guardado explícito.
+#[derive(Clone)]
+pub struct SettingsStore {
+    path: PathBuf,
+    inner: Arc<RwLock<Settings>>,
+}
+
+impl SettingsStore {
+    /// Carga desde disco; si es el primer arranque, guarda los valores por defecto.
+    pub fn open(path: PathBuf) -> Result<(Self, LoadOutcome)> {
+        let outcome = load(&path)?;
+        let store = Self {
+            path,
+            inner: Arc::new(RwLock::new(outcome.settings.clone())),
+        };
+        if outcome.created || outcome.migrated_from.is_some() || outcome.recovered_from_corruption {
+            store.save()?;
+        }
+        Ok((store, outcome))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Copia de la configuración actual.
+    pub fn get(&self) -> Settings {
+        self.inner.read().expect("settings lock envenenado").clone()
+    }
+
+    /// Modifica en memoria y guarda en disco. Devuelve la configuración resultante.
+    pub fn update<F: FnOnce(&mut Settings)>(&self, f: F) -> Result<Settings> {
+        let snapshot = {
+            let mut g = self.inner.write().expect("settings lock envenenado");
+            f(&mut g);
+            g.clone()
+        };
+        save(&self.path, &snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Reemplaza completamente (p. ej. desde la UI) y guarda.
+    pub fn replace(&self, mut new: Settings) -> Result<Settings> {
+        new.schema_version = SCHEMA_VERSION;
+        self.update(|s| *s = new)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        save(&self.path, &self.get())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let out = load(&d.path().join("settings.json")).unwrap();
+        assert!(out.created);
+        assert_eq!(out.settings, Settings::default());
+    }
+
+    #[test]
+    fn roundtrip_and_unknown_keys_preserved() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(
+            &p,
+            r#"{"schemaVersion":1,"futureKey":{"a":1},"clipnotes":{"stripExtensions":false}}"#,
+        )
+        .unwrap();
+        let (store, _) = SettingsStore::open(p.clone()).unwrap();
+        let s = store.get();
+        assert!(!s.clipnotes.strip_extensions);
+        assert_eq!(s.clipnotes.window_width, 360, "campos ausentes usan default");
+        store.save().unwrap();
+        let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(back["futureKey"]["a"], 1);
+    }
+
+    #[test]
+    fn corrupt_file_is_set_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, b"{ esto no es json").unwrap();
+        let (store, out) = SettingsStore::open(p.clone()).unwrap();
+        assert!(out.recovered_from_corruption);
+        assert!(d.path().join("settings.json.corrupt").exists());
+        assert_eq!(store.get(), Settings::default());
+        assert!(p.exists(), "se reescribe un archivo válido");
+    }
+
+    #[test]
+    fn unversioned_file_is_migrated_with_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"general":{"uiLanguage":"en"}}"#).unwrap();
+        let (store, out) = SettingsStore::open(p.clone()).unwrap();
+        assert_eq!(out.migrated_from, Some(0));
+        assert_eq!(store.get().general.ui_language, UiLanguage::En);
+        assert!(d.path().join("settings.json.v0.bak").exists());
+    }
+
+    #[test]
+    fn wrong_types_fall_back_to_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"schemaVersion":1,"clipnotes":{"windowWidth":"ancho"}}"#).unwrap();
+        let out = load(&p).unwrap();
+        assert_eq!(out.settings.clipnotes.window_width, 360);
+    }
+}

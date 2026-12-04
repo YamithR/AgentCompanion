@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  RUST_TOOLCHAIN: "1.99.1"
+  NODE_VERSION: "26"
+  UI_DIR: apps/desktop/ui
+
+jobs:
+  # -------------------------------------------------------------------------
+  # fmt + clippy + tests (Windows: es la única plataforma objetivo)
+  # -------------------------------------------------------------------------
+  check:
+    name: fmt / clippy / test (windows)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-debug
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ env.UI_DIR }}/package-lock.json
+
+      # Runtimes nativos y modelos (vendor/, fuera de git). tauri-build exige
+      # que existan los recursos y el externalBin al compilar la app de bandeja.
+      - name: Cache vendor/
+        uses: actions/cache@v6
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('xtask/src/**', 'xtask/Cargo.toml') }}
+
+      - name: cargo xtask fetch
+        run: cargo xtask fetch
+
+      - name: Frontend (npm ci + build)
+        working-directory: ${{ env.UI_DIR }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: cargo xtask build-worker
+        run: cargo xtask build-worker
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  # -------------------------------------------------------------------------
+  # cargo-deny: cargo-deny-action es una acción Docker, solo corre en Linux.
+  # deny.toml fija [graph].targets = x86_64-pc-windows-msvc, así que el grafo
+  # evaluado es el de Windows aunque el runner sea Ubuntu.
+  # -------------------------------------------------------------------------
+  deny:
+    name: cargo-deny (${{ matrix.checks }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        checks:
+          - licenses bans sources
+          - advisories
+    # Un aviso nuevo de RustSec no debe bloquear PRs ajenos al cambio.
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: ${{ env.RUST_TOOLCHAIN }}
+          command: check ${{ matrix.checks }}
+
+  # -------------------------------------------------------------------------
+  # MSI: en tags v* o manualmente
+  # -------------------------------------------------------------------------
+  release:
+    name: MSI (release)
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [check, deny]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ env.UI_DIR }}/package-lock.json
+
+      - name: Cache vendor/
+        uses: actions/cache@v6
+        with:
+          path: vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('xtask/src/**', 'xtask/Cargo.toml') }}
+
+      - name: cargo xtask fetch
+        run: cargo xtask fetch
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      # THIRD-PARTY-NOTICES.txt (crates Rust) + MODELS-NOTICE.txt (modelos y
+      # runtimes nativos) -> vendor/licenses/, que el MSI instala en licenses/.
+      - name: Avisos de terceros
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force vendor/licenses | Out-Null
+          cargo about generate about.hbs --locked --fail -o THIRD-PARTY-NOTICES.txt
+          Copy-Item THIRD-PARTY-NOTICES.txt vendor/licenses/ -Force
+          Copy-Item licenses/MODELS-NOTICE.txt vendor/licenses/ -Force
+
+      - name: cargo xtask build-worker --release
+        run: cargo xtask build-worker --release
+
+      - name: npm ci
+        working-directory: ${{ env.UI_DIR }}
+        run: npm ci
+
+      - name: tauri build (MSI)
+        working-directory: ${{ env.UI_DIR }}
+        run: npm run tauri build -- --bundles msi
+
+      - name: Upload MSI
+        uses: actions/upload-artifact@v7
+        with:
+          name: AgentCompanion-msi-${{ github.ref_name }}
+          path: target/release/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,81 @@
+# Configuración de cargo-deny (https://embarkstudios.github.io/cargo-deny/).
+# Uso:  cargo deny check            (todo)
+#       cargo deny check licenses   (solo licencias; obligatorio en CI)
+#
+# Política: solo licencias permisivas (MIT / Apache / BSD y equivalentes).
+# Cualquier GPL / LGPL / AGPL / SSPL / licencia no comercial queda prohibida
+# por no estar en la lista `allow`. Ver docs/model-licenses.md para los
+# artefactos no-Rust (modelos, pdfium, onnxruntime, WebView2).
+
+[graph]
+# AgentCompanion solo se distribuye para Windows x64.
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[output]
+feature-depth = 1
+
+# ---------------------------------------------------------------------------
+[advisories]
+# Base de datos RustSec por defecto. Los avisos de crates sin mantenimiento
+# afectan solo a dependencias directas del workspace.
+unmaintained = "workspace"
+yanked = "warn"
+ignore = [
+    # { id = "RUSTSEC-0000-0000", reason = "motivo y fecha de revisión" },
+]
+
+# ---------------------------------------------------------------------------
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0", # webpki-roots / datos de certificados (si aparece)
+]
+# Alta confianza al inferir licencias a partir del texto.
+confidence-threshold = 0.93
+# No avisar por licencias permitidas que hoy no usa ninguna dependencia.
+unused-allowed-license = "allow"
+
+exceptions = [
+    # Excepciones puntuales por crate, siempre con motivo. Ejemplo:
+    # { crate = "ring", allow = ["OpenSSL"] },
+]
+
+[licenses.private]
+# Los crates del workspace (publish = false) no se publican en crates.io.
+ignore = true
+
+# ---------------------------------------------------------------------------
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # AGPL: no usar MuPDF (ver ADR-004).
+    { crate = "mupdf", reason = "AGPL-3.0; se usa pdfium-render" },
+    { crate = "mupdf-sys", reason = "AGPL-3.0; se usa pdfium-render" },
+    # GPL: conversor HTML descartado (ver plan; se usa htmd).
+    { crate = "html2md", reason = "GPL-3.0; se usa htmd" },
+]
+skip = []
+skip-tree = []
+
+# ---------------------------------------------------------------------------
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

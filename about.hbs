@@ -1,0 +1,33 @@
+AgentCompanion - THIRD-PARTY SOFTWARE NOTICES / AVISOS DE SOFTWARE DE TERCEROS
+==============================================================================
+
+AgentCompanion incluye software de terceros. A continuacion se listan las
+licencias de las bibliotecas Rust compiladas en la aplicacion y sus workers.
+AgentCompanion includes third-party software. Below are the licenses of the
+Rust libraries compiled into the application and its workers.
+
+Los componentes nativos y modelos (PaddleOCR, OPUS-MT, pdfium, ONNX Runtime,
+CTranslate2, Microsoft Edge WebView2) se describen en MODELS-NOTICE.txt, en
+esta misma carpeta.
+Native components and models are described in MODELS-NOTICE.txt in this
+same folder.
+
+------------------------------------------------------------------------------
+RESUMEN / OVERVIEW
+------------------------------------------------------------------------------
+{{#each overview}}
+  - {{{name}}} ({{id}}): {{count}}
+{{/each}}
+
+{{#each licenses}}
+==============================================================================
+{{{name}}} ({{id}})
+==============================================================================
+Usado por / Used by:
+{{#each used_by}}
+  - {{crate.name}} {{crate.version}}{{#if crate.repository}} <{{{crate.repository}}}>{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

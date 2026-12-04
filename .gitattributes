@@ -1,0 +1,61 @@
+# Normaliza finales de línea: LF en el repositorio y en el working tree,
+# salvo scripts nativos de Windows que exigen CRLF.
+* text=auto eol=lf
+
+*.rs        text diff=rust
+*.toml      text
+*.md        text diff=markdown
+*.json      text
+*.yml       text
+*.yaml      text
+*.ts        text
+*.svelte    text
+*.hbs       text
+*.txt       text
+
+*.ps1       text eol=crlf
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+*.wxs       text eol=crlf
+*.wxi       text eol=crlf
+*.wxl       text eol=crlf
+
+# Cargo.lock / package-lock.json: sin diff ruidoso en revisiones
+Cargo.lock          text -diff linguist-generated=true
+package-lock.json   text -diff linguist-generated=true
+
+# Binarios: nunca convertir finales de línea ni intentar diff
+*.onnx      binary
+*.pdmodel   binary
+*.pdiparams binary
+*.bin       binary
+*.dll       binary
+*.exe       binary
+*.lib       binary
+*.pdb       binary
+*.msi       binary
+*.ico       binary
+*.icns      binary
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.bmp       binary
+*.tif       binary
+*.tiff      binary
+*.webp      binary
+*.pdf       binary
+*.docx      binary
+*.pptx      binary
+*.xlsx      binary
+*.xls       binary
+*.ods       binary
+*.msg       binary
+*.zip       binary
+*.7z        binary
+*.woff      binary
+*.woff2     binary
+
+# Corpus de regresión: los .md dorados deben compararse byte a byte (LF).
+tests/corpus/**/*.md text eol=lf
+tests/corpus/**/*.eml binary

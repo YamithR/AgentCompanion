@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ac-core",
+    "apps/desktop/src-tauri",
+    "apps/worker",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Yamith Romero"]
+repository = "https://github.com/YamithR/AgentCompanion"
+
+[workspace.dependencies]
+ac-core = { path = "crates/ac-core" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+directories = "6"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

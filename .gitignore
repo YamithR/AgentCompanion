@@ -1,0 +1,22 @@
+# Proyectos base (solo referencia, repos independientes)
+/ClipNotes-Windows/
+/MarkItDown-UI/
+/NeoTraductorGenomeShell/
+
+# Rust
+/target/
+**/target/
+
+# Node / frontend
+node_modules/
+/apps/desktop/ui/dist/
+
+# Binarios y modelos descargados por `cargo xtask fetch`
+/vendor/
+/apps/desktop/src-tauri/binaries/
+/apps/desktop/src-tauri/gen/
+
+# Salidas de pruebas
+/out/
+*.log
+/THIRD-PARTY-NOTICES.txt

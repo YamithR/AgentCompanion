@@ -1,0 +1,61 @@
+{
+  "$schema": "../ui/node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "AgentCompanion",
+  "identifier": "com.yamithr.agentcompanion",
+  "build": {
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../ui",
+      "wait": false
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../ui"
+    },
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi"],
+    "publisher": "Yamith Romero",
+    "copyright": "© 2026 Yamith Romero",
+    "category": "Productivity",
+    "shortDescription": "Suite de bandeja para agentes marítimos",
+    "longDescription": "ClipNotes, traductor híbrido, convertidor de documentos a Markdown con OCR local y extractor de texto de pantalla.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/ac-worker"],
+    "resources": {
+      "../../../vendor/bin/pdfium.dll": "pdfium.dll",
+      "../../../vendor/bin/onnxruntime.dll": "onnxruntime.dll",
+      "../../../vendor/bin/msvcp140.dll": "msvcp140.dll",
+      "../../../vendor/bin/msvcp140_1.dll": "msvcp140_1.dll",
+      "../../../vendor/bin/vcruntime140.dll": "vcruntime140.dll",
+      "../../../vendor/bin/vcruntime140_1.dll": "vcruntime140_1.dll",
+      "../../../vendor/models/": "models/",
+      "../../../vendor/licenses/": "licenses/"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller",
+        "silent": true
+      },
+      "wix": {
+        "upgradeCode": "C848BA32-68D0-43B2-9C9A-DA3B495CC77D",
+        "language": ["es-ES", "en-US"]
+      }
+    }
+  }
+}

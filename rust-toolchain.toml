@@ -1,0 +1,7 @@
+# Toolchain fijado para builds reproducibles (local y CI).
+# CRT dinámico (sin +crt-static): ver docs/decisions.md (ADR-006).
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"

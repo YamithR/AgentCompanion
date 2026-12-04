@@ -1,0 +1,286 @@
+/* Estilo común (oscuro, al estilo PowerToys / Fluent). */
+:root {
+  color-scheme: dark;
+  --bg: #202020;
+  --bg-elev: #2b2b2b;
+  --bg-elev-2: #323232;
+  --bg-hover: #3a3a3a;
+  --border: #3d3d3d;
+  --border-strong: #4a4a4a;
+  --text: #f3f3f3;
+  --text-dim: #b8b8b8;
+  --text-faint: #8a8a8a;
+  --accent: #4cc2ff;
+  --accent-strong: #60cdff;
+  --accent-text: #003a57;
+  --danger: #ff99a4;
+  --danger-bg: #442726;
+  --warn: #fce100;
+  --warn-bg: #433519;
+  --ok: #6ccb5f;
+  --radius: 6px;
+  --radius-lg: 8px;
+  --font: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  --mono: 'Cascadia Mono', Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+
+#app {
+  height: 100%;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 600;
+}
+h1 {
+  font-size: 22px;
+}
+h2 {
+  font-size: 17px;
+}
+h3 {
+  font-size: 14px;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+  cursor: pointer;
+}
+a:hover {
+  text-decoration: underline;
+}
+
+.dim {
+  color: var(--text-dim);
+}
+.faint {
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.mono {
+  font-family: var(--mono);
+}
+
+button,
+.btn {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 5px 14px;
+  min-height: 32px;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+button:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+button.primary {
+  background: var(--accent);
+  color: var(--accent-text);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+}
+button.ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+button.link {
+  background: none;
+  border: none;
+  padding: 0;
+  min-height: 0;
+  color: var(--accent);
+}
+button.link:hover {
+  background: none;
+  text-decoration: underline;
+}
+
+input[type='text'],
+select {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border-strong);
+  border-bottom-color: var(--text-faint);
+  border-radius: var(--radius);
+  padding: 5px 10px;
+  min-height: 32px;
+  outline: none;
+}
+input[type='text']:focus,
+select:focus {
+  border-bottom: 2px solid var(--accent);
+}
+input:disabled,
+select:disabled {
+  opacity: 0.5;
+}
+select option {
+  background: var(--bg-elev);
+}
+
+/* Interruptor */
+.toggle {
+  position: relative;
+  display: inline-block;
+  width: 40px;
+  height: 20px;
+  flex: none;
+}
+.toggle input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.toggle span {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--text-dim);
+  border-radius: 10px;
+  transition: background 0.12s;
+  cursor: pointer;
+}
+.toggle span::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transition: transform 0.12s;
+}
+.toggle input:checked + span {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.toggle input:checked + span::before {
+  background: var(--accent-text);
+  transform: translateX(20px);
+}
+.toggle input:focus-visible + span {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+/* Tarjetas de opciones */
+.card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 16px;
+  min-height: 62px;
+}
+.row + .row {
+  border-top: 1px solid var(--border);
+}
+.row .label {
+  flex: 1;
+  min-width: 0;
+}
+.row .label .desc {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.banner {
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.banner.error {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.banner.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.banner.ok {
+  background: #1f3a22;
+  color: var(--ok);
+}
+
+/* Barra de título para ventanas sin marco */
+.titlebar {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  padding-left: 12px;
+  gap: 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.titlebar .title {
+  flex: 1;
+  font-size: 12px;
+  color: var(--text-dim);
+  pointer-events: none;
+}
+.titlebar button {
+  min-height: 0;
+  height: 36px;
+  width: 44px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+}
+.titlebar button:hover {
+  background: #c42b1c;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: #555;
+  border-radius: 5px;
+  border: 2px solid var(--bg);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
