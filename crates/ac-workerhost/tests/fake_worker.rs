@@ -291,7 +291,10 @@ async fn circuit_breaker_disables_then_reset() {
     }
     let st = wait_status(&h, Duration::from_secs(3), |s| matches!(s, WorkerStatus::Disabled(_))).await;
     assert!(
-        matches!(st, WorkerStatus::Disabled(DisabledReason::TooManyCrashes { count: 3, window_s: 60 })),
+        matches!(
+            st,
+            WorkerStatus::Disabled(DisabledReason::TooManyCrashes { count: 3, window_s: 60 })
+        ),
         "{st:?}"
     );
     let t = Instant::now();

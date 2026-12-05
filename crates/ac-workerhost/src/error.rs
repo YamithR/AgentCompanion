@@ -98,8 +98,10 @@ mod tests {
             json!({"state": "disabled", "detail": {"kind": "tooManyCrashes", "count": 6, "windowS": 60}})
         );
         assert_eq!(
-            serde_json::to_value(WorkerStatus::Disabled(DisabledReason::ExeMissing { path: "C:/x.exe".into() }))
-                .unwrap(),
+            serde_json::to_value(WorkerStatus::Disabled(DisabledReason::ExeMissing {
+                path: "C:/x.exe".into()
+            }))
+            .unwrap(),
             json!({"state": "disabled", "detail": {"kind": "exeMissing", "path": "C:/x.exe"}})
         );
     }

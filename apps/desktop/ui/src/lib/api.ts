@@ -308,6 +308,7 @@ export type FailureKind =
   | 'quota'
   | 'auth'
   | 'offlineUnavailable'
+  | 'workerDisabled'
   | 'worker'
   | 'serviceUnavailable'
   | 'badResponse'
@@ -334,6 +335,8 @@ export interface HistoryEntry {
   engine: EngineId;
   input: string;
   output: string;
+  /** La entrada o la salida se guardó recortada (máx. 2000 caracteres). */
+  truncated: boolean;
 }
 
 export interface EngineTest {
@@ -347,7 +350,10 @@ export type WorkerStatus =
   | { state: 'starting' }
   | { state: 'ready' }
   | { state: 'crashed'; detail: { count: number } }
-  | { state: 'disabled'; detail: string };
+  | { state: 'disabled'; detail: DisabledReason };
+
+/** Por qué el worker `mt` quedó deshabilitado (se rearma con `translator.resetWorker`). */
+export type DisabledReason = { kind: 'exeMissing'; path: string } | { kind: 'tooManyCrashes'; count: number; windowS: number };
 
 export interface WorkerInfo {
   status: WorkerStatus;
@@ -370,6 +376,7 @@ export type SelectionPayload =
   | { kind: 'failed'; error: SelectionError };
 
 export const TRANSLATOR_SHOWN = 'translator-shown';
+export const TRANSLATOR_HIDDEN = 'translator-hidden';
 export const TRANSLATOR_SELECTION_READY = 'translator-selection-ready';
 export const TRANSLATOR_WORKER_STATUS = 'translator-worker-status';
 
@@ -382,6 +389,8 @@ export const translator = {
   clearHistory: () => invoke<void>('translator_history_clear'),
   testEngine: (engine: EngineId, region?: string) => invoke<EngineTest>('translator_test_engine', { engine, region }),
   workerStatus: () => invoke<WorkerInfo>('translator_worker_status'),
+  /** «Reiniciar motor offline»: rearma el worker deshabilitado (circuit breaker / exe ausente). */
+  resetWorker: () => invoke<WorkerInfo>('translator_worker_reset'),
   takeSelection: () => invoke<SelectionPayload | null>('translator_take_selection'),
 };
 

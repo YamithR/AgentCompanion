@@ -167,6 +167,21 @@
 
   // Estado del worker `mt` (motor offline).
   let worker = $state<WorkerInfo | null>(null);
+  let resettingWorker = $state(false);
+
+  /** «Reiniciar motor offline»: rearma el worker deshabilitado (también lo hace «Probar motor offline»). */
+  async function resetWorker() {
+    if (resettingWorker) return;
+    resettingWorker = true;
+    try {
+      worker = await translator.resetWorker();
+      tests.offline = { state: 'ok', text: t('translator.worker.resetDone') };
+    } catch (e) {
+      tests.offline = { state: 'error', text: String(e) };
+    } finally {
+      resettingWorker = false;
+    }
+  }
 
   // Términos protegidos: uno por línea (el backend los normaliza al guardar).
   const MAX_TERMS = 500;
@@ -632,6 +647,9 @@
                 </div>
               {/if}
             </div>
+            {#if worker?.status.state === 'disabled'}
+              <button disabled={resettingWorker} onclick={resetWorker}>{t('translator.worker.reset')}</button>
+            {/if}
             <button disabled={tests.offline?.state === 'running'} onclick={() => testEngine('offline')}>
               {t('settings.translator.worker.test')}
             </button>

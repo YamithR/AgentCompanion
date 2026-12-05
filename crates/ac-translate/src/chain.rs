@@ -478,9 +478,15 @@ mod tests {
         let g = chain.next_generation();
         chain.retire();
         assert!(chain.is_retired());
-        assert_eq!(chain.translate(req("Hola.", g)).await.unwrap_err(), TranslateError::Cancelled);
+        assert_eq!(
+            chain.translate(req("Hola.", g)).await.unwrap_err(),
+            TranslateError::Cancelled
+        );
         let g2 = chain.next_generation();
-        assert_eq!(chain.translate(req("Hola.", g2)).await.unwrap_err(), TranslateError::Cancelled);
+        assert_eq!(
+            chain.translate(req("Hola.", g2)).await.unwrap_err(),
+            TranslateError::Cancelled
+        );
         assert_eq!(online.calls(), 0, "el motor online no debe recibir el texto");
         assert_eq!(off.calls(), 0);
 

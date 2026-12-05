@@ -62,7 +62,7 @@ Las DLL se cargan **siempre por ruta absoluta** (`Pdfium::bind_to_library(<dir>\
 - `ping`:
   ```json
   {"id":1,"cmd":"ping"}
-  {"id":1,"ok":true,"pong":true,"version":"0.1.1"}
+  {"id":1,"ok":true,"pong":true,"version":"0.2.0"}
   ```
 - Un `id` desconocido o una línea que no es JSON produce `ok:false`; el worker no termina por una petición inválida.
 - EOF en stdin = salida ordenada.

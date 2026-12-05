@@ -184,6 +184,14 @@ const es = {
   'translator.auto': 'Detectar',
   'translator.swap': 'Intercambiar idiomas y textos',
   'translator.detected': 'Detectado: {lang}',
+  'translator.detectedDir': 'Detectado: {from} → {to}',
+  'translator.history.truncated': 'recortado',
+  'translator.history.truncatedNotice':
+    'Esta entrada del historial se guardó recortada (máx. {max} caracteres): el texto de origen y la traducción están incompletos. Pulsa Traducir para traducir de nuevo lo restaurado.',
+  'translator.worker.reset': 'Reiniciar motor offline',
+  'translator.worker.resetDone': 'Motor offline rearmado; se iniciará en la próxima traducción.',
+  'translator.worker.disabled.exeMissing': 'Motor offline: desactivado (no se encontró el worker)',
+  'translator.worker.disabled.tooManyCrashes': 'Motor offline: desactivado tras {count} caídas en {s} s',
   'translator.placeholder': 'Escribe o pega el texto… (Ctrl+Enter para traducir)',
   'translator.outputPlaceholder': 'La traducción aparecerá aquí.',
   'translator.translate': 'Traducir',
@@ -215,6 +223,8 @@ const es = {
   'translator.err.quota': 'Cuota del servicio agotada.',
   'translator.err.auth': 'Clave de API inválida o sin permisos.',
   'translator.err.offlineUnavailable': 'El motor offline no está disponible (falta el worker o el modelo).',
+  'translator.err.workerDisabled':
+    'El motor offline se desactivó (falló varias veces seguidas o no se encontró el worker). Pulsa «Reiniciar motor offline» para volver a intentarlo.',
   'translator.err.worker': 'El worker de traducción falló. Reintenta: se reinicia solo.',
   'translator.err.serviceUnavailable': 'El servicio online no está disponible.',
   'translator.err.badResponse': 'El motor devolvió una respuesta inválida.',
@@ -230,7 +240,6 @@ const es = {
   'translator.worker.starting': 'Motor offline: iniciando…',
   'translator.worker.ready': 'Motor offline: listo',
   'translator.worker.crashed': 'Motor offline: se cayó ({count}); se reinicia en la próxima traducción',
-  'translator.worker.disabled': 'Motor offline: desactivado ({detail})',
   'translator.worker.exeMissing': 'No se encuentra el worker: {exe}',
   'translator.worker.modelsMissing': 'Faltan modelos: {pairs}',
   'about.worker': 'Traductor offline',
@@ -477,6 +486,14 @@ const en: Record<MessageKey, string> = {
   'translator.auto': 'Detect',
   'translator.swap': 'Swap languages and texts',
   'translator.detected': 'Detected: {lang}',
+  'translator.detectedDir': 'Detected: {from} → {to}',
+  'translator.history.truncated': 'truncated',
+  'translator.history.truncatedNotice':
+    'This history entry was saved truncated (max. {max} characters): the source text and the translation are incomplete. Press Translate to translate the restored text again.',
+  'translator.worker.reset': 'Restart offline engine',
+  'translator.worker.resetDone': 'Offline engine re-armed; it will start on the next translation.',
+  'translator.worker.disabled.exeMissing': 'Offline engine: disabled (worker not found)',
+  'translator.worker.disabled.tooManyCrashes': 'Offline engine: disabled after {count} crashes in {s} s',
   'translator.placeholder': 'Type or paste text… (Ctrl+Enter to translate)',
   'translator.outputPlaceholder': 'The translation will appear here.',
   'translator.translate': 'Translate',
@@ -508,6 +525,8 @@ const en: Record<MessageKey, string> = {
   'translator.err.quota': 'Service quota exhausted.',
   'translator.err.auth': 'Invalid API key or missing permissions.',
   'translator.err.offlineUnavailable': 'The offline engine is not available (worker or model missing).',
+  'translator.err.workerDisabled':
+    'The offline engine was disabled (it failed several times in a row or the worker was not found). Press “Restart offline engine” to try again.',
   'translator.err.worker': 'The translation worker failed. Retry: it restarts by itself.',
   'translator.err.serviceUnavailable': 'The online service is not available.',
   'translator.err.badResponse': 'The engine returned an invalid response.',
@@ -523,7 +542,6 @@ const en: Record<MessageKey, string> = {
   'translator.worker.starting': 'Offline engine: starting…',
   'translator.worker.ready': 'Offline engine: ready',
   'translator.worker.crashed': 'Offline engine: crashed ({count}); restarts on the next translation',
-  'translator.worker.disabled': 'Offline engine: disabled ({detail})',
   'translator.worker.exeMissing': 'Worker not found: {exe}',
   'translator.worker.modelsMissing': 'Missing models: {pairs}',
   'about.worker': 'Offline translator',
@@ -701,7 +719,11 @@ export function workerStatusText(w: WorkerInfo): string {
       line = t('translator.worker.crashed', { count: st.detail.count });
       break;
     case 'disabled':
-      line = t('translator.worker.disabled', { detail: st.detail });
+      // Motivo legible por máquina (nunca el texto técnico en español del backend).
+      line =
+        st.detail.kind === 'tooManyCrashes'
+          ? t('translator.worker.disabled.tooManyCrashes', { count: st.detail.count, s: st.detail.windowS })
+          : t('translator.worker.disabled.exeMissing');
       break;
     default:
       line = t(`translator.worker.${st.state}` as MessageKey);

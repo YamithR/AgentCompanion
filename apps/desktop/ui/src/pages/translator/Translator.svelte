@@ -4,8 +4,12 @@
   //   cuya generación coincide con la última petición. Toda petición termina en éxito, error o
   //   cancelación, y un temporizador de seguridad apaga el indicador si la respuesta no llega nunca.
   // - Ctrl+Enter traduce; Esc cierra el historial o, si no está abierto, oculta la ventana.
+  // - Al ocultarse la ventana (evento del backend) se cancela la petición en curso: un resultado tardío
+  //   no se muestra ni se copia al portapapeles con la ventana oculta.
+  // - Si una petición falla, se borra la salida anterior (no corresponde al texto actual).
   import { onMount, tick } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { writeText } from '@tauri-apps/plugin-clipboard-manager';
   import {
     api,
@@ -13,6 +17,7 @@
     onSettingsChanged,
     onWorkerStatus,
     translator,
+    TRANSLATOR_HIDDEN,
     TRANSLATOR_SELECTION_READY,
     TRANSLATOR_SHOWN,
     type EngineId,
@@ -32,6 +37,8 @@
   /** Mayor que el timeout offline del backend (120 s): solo salta si la respuesta se pierde. */
   const WATCHDOG_MS = 150_000;
   const HISTORY_PAGE = 100;
+  /** Igual que `ac_translate::history::MAX_CHARS`. */
+  const HISTORY_MAX_CHARS = 2000;
 
   let settings = $state<Settings | null>(null);
   let src = $state<SourceLang>('auto');
@@ -46,11 +53,14 @@
   let historyOpen = $state(false);
   let history = $state<HistoryEntry[]>([]);
   let toast = $state<string | null>(null);
+  let resetting = $state(false);
 
   let inputEl = $state<HTMLTextAreaElement | null>(null);
 
   // No reactivos.
   let latestGen: number | null = null;
+  /** La ventana está oculta (evento `translator-hidden`; se vuelve a `false` con `translator-shown`). */
+  let hidden = false;
   let autoTimer: ReturnType<typeof setTimeout> | undefined;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -69,6 +79,14 @@
     result ? result.warningTexts.filter((_, i) => !result!.warnings[i].startsWith('onlineFallback')) : [],
   );
   const workerLine = $derived(worker ? workerStatusText(worker) : '');
+  const workerDisabled = $derived(worker?.status.state === 'disabled');
+  /** Dirección efectiva con detección automática (puede invertirse si el texto ya está en el destino). */
+  const detectedText = $derived.by(() => {
+    if (src !== 'auto' || !result?.detected) return '';
+    return result.tgt !== tgt
+      ? t('translator.detectedDir', { from: langName(result.src), to: langName(result.tgt) })
+      : t('translator.detected', { lang: langName(result.detected) });
+  });
   const workerProblem = $derived(
     !!worker &&
       (worker.status.state === 'disabled' ||
@@ -143,7 +161,7 @@
       finish(gen);
       result = r;
       output = r.text;
-      if (settings?.translator.autoCopy && r.text.trim()) {
+      if (settings?.translator.autoCopy && r.text.trim() && (await isShown())) {
         try {
           await writeText(r.text);
           showToast(t('translator.autoCopied'));
@@ -161,8 +179,48 @@
         void runTranslate(true);
         return;
       }
+      // La salida anterior (y su insignia) corresponde a otro texto: no debe quedar visible ni copiable.
+      output = '';
+      result = null;
       error = f;
     }
+  }
+
+  /** `true` si la ventana sigue visible (no se copia nada al portapapeles con la ventana oculta). */
+  async function isShown(): Promise<boolean> {
+    if (hidden) return false;
+    try {
+      return await getCurrentWindow().isVisible();
+    } catch {
+      return !hidden;
+    }
+  }
+
+  /** La ventana se ocultó: se cancela la traducción en curso y la traducción automática pendiente. */
+  function onHidden() {
+    hidden = true;
+    clearTimeout(autoTimer);
+    if (pendingGen !== null) void cancel();
+  }
+
+  /** «Reiniciar motor offline» (worker deshabilitado). Con `retry`, vuelve a traducir. */
+  async function resetWorker(retry = false) {
+    if (resetting) return;
+    resetting = true;
+    try {
+      worker = await translator.resetWorker();
+      if (retry && input.trim()) void runTranslate();
+      else showToast(t('translator.worker.resetDone'));
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      resetting = false;
+    }
+  }
+
+  function onRetry() {
+    if (error?.kind === 'workerDisabled' || workerDisabled) void resetWorker(true);
+    else void runTranslate();
   }
 
   /** Olvida la petición en curso (su respuesta se ignorará). */
@@ -254,7 +312,8 @@
     output = h.output;
     result = null;
     error = null;
-    notice = null;
+    // El historial guarda como mucho 2000 caracteres: si se recortó, se avisa (el texto está incompleto).
+    notice = h.truncated ? t('translator.history.truncatedNotice', { max: HISTORY_MAX_CHARS }) : null;
     historyOpen = false;
     inputEl?.focus();
   }
@@ -348,7 +407,13 @@
         .catch(() => {});
       unlisten.push(await onSettingsChanged((s) => (settings = s)));
       unlisten.push(await onWorkerStatus((w) => (worker = w)));
-      unlisten.push(await listen(TRANSLATOR_SHOWN, () => void focusInput(true)));
+      unlisten.push(
+        await listen(TRANSLATOR_SHOWN, () => {
+          hidden = false;
+          void focusInput(true);
+        }),
+      );
+      unlisten.push(await listen(TRANSLATOR_HIDDEN, onHidden));
       unlisten.push(await listen(TRANSLATOR_SELECTION_READY, () => void takeSelection()));
       // Una captura que llegó antes de que la página escuchara.
       await takeSelection();
@@ -414,9 +479,9 @@
       <option value="es">{langName('es')}</option>
       <option value="en">{langName('en')}</option>
     </select>
-    {#if src === 'auto' && result?.detected}
-      <span class="chip" title={`${langName(result.src)} → ${langName(result.tgt)}`}>
-        {t('translator.detected', { lang: langName(result.detected) })}
+    {#if detectedText && result}
+      <span class="chip" class:inverted={result.tgt !== tgt} title={`${langName(result.src)} → ${langName(result.tgt)}`}>
+        {detectedText}
       </span>
     {/if}
   </div>
@@ -467,8 +532,10 @@
   {#if error}
     <div class="banner error msg err" role="alert">
       <span>{translateFailureText(error, MAX_CHARS)}</span>
-      {#if error.kind !== 'tooLong'}
-        <button class="small" onclick={() => runTranslate()}>{t('translator.retry')}</button>
+      {#if error.kind === 'workerDisabled' || (workerDisabled && error.kind === 'offlineUnavailable')}
+        <button class="small" disabled={resetting} onclick={onRetry}>{t('translator.worker.reset')}</button>
+      {:else if error.kind !== 'tooLong'}
+        <button class="small" onclick={onRetry}>{t('translator.retry')}</button>
       {/if}
     </div>
   {/if}
@@ -488,7 +555,12 @@
   </div>
 
   {#if workerLine}
-    <div class="status faint" class:warn-text={workerProblem} title={worker?.exe}>{workerLine}</div>
+    <div class="status faint" class:warn-text={workerProblem} title={worker?.exe}>
+      <span class="status-text">{workerLine}</span>
+      {#if workerDisabled}
+        <button class="link small" disabled={resetting} onclick={() => resetWorker()}>{t('translator.worker.reset')}</button>
+      {/if}
+    </div>
   {/if}
 
   {#if historyOpen}
@@ -508,6 +580,7 @@
             <button class="entry" title={t('translator.history.restore')} onclick={() => restore(h)}>
               <span class="entry-meta faint">
                 {h.src.toUpperCase()} → {h.tgt.toUpperCase()} · {engineLabel(h.engine)} · {formatTime(h.tsMs)}
+                {#if h.truncated}<span class="trunc">· {t('translator.history.truncated')}</span>{/if}
               </span>
               <span class="entry-in">{h.input}</span>
               <span class="entry-out dim">{h.output}</span>
@@ -694,9 +767,27 @@
   .status {
     padding: 0 12px;
     flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .status-text {
+    flex: 1;
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .status button.link {
+    flex: none;
+  }
+  .chip.inverted {
+    color: var(--warn);
+    border-color: #6b5a12;
+  }
+  .trunc {
+    color: var(--warn);
   }
   .spinner {
     width: 16px;

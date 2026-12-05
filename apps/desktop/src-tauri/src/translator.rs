@@ -1196,11 +1196,23 @@ mod tests {
             ..base.clone()
         };
         // Desactivar o cambiar de motor: cadena solo-offline síncrona hasta tener la nueva.
-        assert!(needs_interim_offline_chain(&with(OnlineEngine::Deepl), &with(OnlineEngine::None)));
-        assert!(needs_interim_offline_chain(&with(OnlineEngine::Deepl), &with(OnlineEngine::Azure)));
-        assert!(needs_interim_offline_chain(&with(OnlineEngine::None), &with(OnlineEngine::Deepl)));
+        assert!(needs_interim_offline_chain(
+            &with(OnlineEngine::Deepl),
+            &with(OnlineEngine::None)
+        ));
+        assert!(needs_interim_offline_chain(
+            &with(OnlineEngine::Deepl),
+            &with(OnlineEngine::Azure)
+        ));
+        assert!(needs_interim_offline_chain(
+            &with(OnlineEngine::None),
+            &with(OnlineEngine::Deepl)
+        ));
         // Mismo motor (p. ej. solo cambian los términos): se mantiene hasta la reconstrucción.
-        assert!(!needs_interim_offline_chain(&with(OnlineEngine::Deepl), &with(OnlineEngine::Deepl)));
+        assert!(!needs_interim_offline_chain(
+            &with(OnlineEngine::Deepl),
+            &with(OnlineEngine::Deepl)
+        ));
     }
 
     /// Instalar una cadena nueva retira la anterior: una petición que ya la tenía en la mano (obtenida

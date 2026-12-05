@@ -327,10 +327,9 @@ mod tests {
         assert!(!HistoryEntry::now(Lang::Es, Lang::En, EngineId::Offline, &exact, &exact).truncated);
         assert!(HistoryEntry::now(Lang::Es, Lang::En, EngineId::Offline, "x", &long).truncated);
         // Líneas antiguas sin el campo: no recortadas.
-        let old: HistoryEntry = serde_json::from_str(
-            r#"{"tsMs":1,"src":"es","tgt":"en","engine":"offline","input":"a","output":"b"}"#,
-        )
-        .unwrap();
+        let old: HistoryEntry =
+            serde_json::from_str(r#"{"tsMs":1,"src":"es","tgt":"en","engine":"offline","input":"a","output":"b"}"#)
+                .unwrap();
         assert!(!old.truncated);
         h.clear().unwrap();
         assert!(h.load_recent(10).is_empty());

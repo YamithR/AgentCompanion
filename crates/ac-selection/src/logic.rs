@@ -233,7 +233,10 @@ mod tests {
         assert_eq!(pending_restore_decision(7, 7, Some(10), Some(10)), Restore);
         assert_eq!(pending_restore_decision(7, 7, None, Some(10)), Restore);
         // Copia tardía de la propia app objetivo.
-        assert_eq!(pending_restore_decision(8, 7, Some(10), Some(10)), RestoreAfterTargetCopy);
+        assert_eq!(
+            pending_restore_decision(8, 7, Some(10), Some(10)),
+            RestoreAfterTargetCopy
+        );
         // Otro proceso (usuario, copia automática del traductor = nuestro propio PID) escribió: no se pisa.
         assert_eq!(pending_restore_decision(8, 7, Some(99), Some(10)), Abandon);
         assert_eq!(pending_restore_decision(8, 7, None, Some(10)), Abandon);

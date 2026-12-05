@@ -179,7 +179,11 @@ impl Snapshot {
     /// Reintento de una restauración pendiente: con el portapapeles **ya abierto** (nadie más puede
     /// escribir mientras tanto) comprueba quién escribió desde `expected_seq` y solo restaura si nadie lo
     /// hizo o si fue la propia app objetivo; si escribió otro proceso devuelve `Abandon` sin tocar nada.
-    fn restore_if_unchanged(&self, expected_seq: u32, target_pid: Option<u32>) -> Result<PendingRestore, SelectionError> {
+    fn restore_if_unchanged(
+        &self,
+        expected_seq: u32,
+        target_pid: Option<u32>,
+    ) -> Result<PendingRestore, SelectionError> {
         let _open = Open::with_retry(OPEN_RETRY_RESTORE)?;
         let decision = logic::pending_restore_decision(sequence(), expected_seq, clipboard_owner_pid(), target_pid);
         if decision != PendingRestore::Abandon {
