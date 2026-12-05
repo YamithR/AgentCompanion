@@ -1,0 +1,34 @@
+[package]
+name = "ac-workerhost"
+description = "Supervisor de procesos ac-worker de AgentCompanion: JSONL por stdin/stdout, Job Object, reinicio con backoff, timeout y cierre por inactividad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Worker falso (solo std + serde_json) para las pruebas de integración: `CARGO_BIN_EXE_ac-fake-worker`.
+# No es parte del producto; no lo empaqueta el MSI (solo `ac-worker` es externalBin).
+[[bin]]
+name = "ac-fake-worker"
+path = "tests/support/fake_worker.rs"
+test = false
+doc = false
+bench = false

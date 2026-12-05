@@ -1,0 +1,21 @@
+[package]
+name = "ac-clipnotes"
+description = "ClipNotes de AgentCompanion: biblioteca de notas confinada a una carpeta raíz (listado, lectura, búsqueda, edición)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ac-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+trash.workspace = true
+encoding_rs.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

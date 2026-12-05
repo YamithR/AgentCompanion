@@ -123,9 +123,14 @@ pub struct TranslatorSettings {
     pub azure_region: String,
     /// Copiar automáticamente el resultado.
     pub auto_copy: bool,
+    /// Traducir automáticamente tras una pausa al escribir.
+    pub auto_translate: bool,
     pub history_size: u32,
     /// Términos que nunca se traducen (nombres de buques, códigos…).
     pub protected_terms: Vec<String>,
+    /// Tamaño lógico de la ventana del traductor (se guarda al ocultarla, solo si cambió).
+    pub window_width: u32,
+    pub window_height: u32,
 }
 
 impl Default for TranslatorSettings {
@@ -136,8 +141,11 @@ impl Default for TranslatorSettings {
             online_engine: OnlineEngine::None,
             azure_region: String::new(),
             auto_copy: false,
+            auto_translate: false,
             history_size: 50,
             protected_terms: Vec::new(),
+            window_width: 560,
+            window_height: 440,
         }
     }
 }
@@ -418,6 +426,34 @@ mod tests {
         assert_eq!(out.migrated_from, Some(0));
         assert_eq!(store.get().general.ui_language, UiLanguage::En);
         assert!(d.path().join("settings.json.v0.bak").exists());
+    }
+
+    /// Archivos de la 0.1.x (sin `autoTranslate` ni el tamaño de la ventana del traductor): los campos
+    /// nuevos toman su valor por defecto y el resto se conserva.
+    #[test]
+    fn translator_fields_added_in_0_2_default_when_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(
+            &p,
+            r#"{"schemaVersion":1,"translator":{"sourceLang":"es","targetLang":"en","autoCopy":true,"historySize":20,"protectedTerms":["NORDIC SEA"]}}"#,
+        )
+        .unwrap();
+        let (store, out) = SettingsStore::open(p.clone()).unwrap();
+        assert_eq!(out.migrated_from, None);
+        let t = store.get().translator;
+        assert_eq!(t.source_lang, "es");
+        assert!(t.auto_copy);
+        assert_eq!(t.history_size, 20);
+        assert_eq!(t.protected_terms, vec!["NORDIC SEA".to_string()]);
+        assert!(!t.auto_translate);
+        assert_eq!((t.window_width, t.window_height), (560, 440));
+        // Y se guardan con nombres camelCase.
+        store.save().unwrap();
+        let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(back["translator"]["autoTranslate"], false);
+        assert_eq!(back["translator"]["windowWidth"], 560);
+        assert_eq!(back["translator"]["windowHeight"], 440);
     }
 
     #[test]

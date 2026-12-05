@@ -50,6 +50,8 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         ids::ABOUT => windows::show(app, WindowKind::About),
         ids::QUIT => {
             tracing::info!("salida solicitada desde la bandeja");
+            crate::clipnotes::flush_size(app);
+            crate::translator::flush_size(app);
             app.exit(0);
         }
         other => tracing::debug!(id = other, "evento de menú desconocido"),

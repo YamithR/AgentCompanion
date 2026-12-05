@@ -3,13 +3,19 @@
 
 use std::time::{Duration, Instant};
 
+use ac_core::settings::UiLanguage;
+
 use tauri::window::Color;
 use tauri::{
-    AppHandle, LogicalSize, Manager, PhysicalPosition, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
-    WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    Window, WindowEvent,
 };
 
+use crate::clipnotes::{self, ClipNotesState};
 use crate::state::{AppState, PluginRegistrar};
+
+/// Evento para que una ventana de Configuración ya abierta cambie de pestaña.
+pub const SETTINGS_OPEN_TAB: &str = "settings-open-tab";
 
 /// Fondo oscuro (igual que `--bg` en la UI) para evitar el destello blanco al mostrar.
 const BG: Color = Color(32, 32, 32, 255);
@@ -53,18 +59,62 @@ impl WindowKind {
     pub fn is_persistent(self) -> bool {
         matches!(self, WindowKind::ClipNotes | WindowKind::Translator)
     }
+
+    pub const ALL: [WindowKind; 5] = [
+        WindowKind::ClipNotes,
+        WindowKind::Translator,
+        WindowKind::Converter,
+        WindowKind::Settings,
+        WindowKind::About,
+    ];
+
+    /// Título nativo (barra de título, barra de tareas, Alt+Tab) en el idioma de la UI.
+    pub fn title(self, lang: UiLanguage) -> &'static str {
+        match (self, lang) {
+            (WindowKind::ClipNotes, _) => "ClipNotes",
+            (WindowKind::Translator, UiLanguage::Es) => "AgentCompanion — Traductor",
+            (WindowKind::Translator, UiLanguage::En) => "AgentCompanion — Translator",
+            (WindowKind::Converter, UiLanguage::Es) => "AgentCompanion — Convertir a Markdown",
+            (WindowKind::Converter, UiLanguage::En) => "AgentCompanion — Convert to Markdown",
+            (WindowKind::Settings, UiLanguage::Es) => "AgentCompanion — Configuración",
+            (WindowKind::Settings, UiLanguage::En) => "AgentCompanion — Settings",
+            (WindowKind::About, UiLanguage::Es) => "AgentCompanion — Acerca de",
+            (WindowKind::About, UiLanguage::En) => "AgentCompanion — About",
+        }
+    }
 }
 
-fn build(app: &AppHandle, kind: WindowKind) -> tauri::Result<WebviewWindow> {
-    let url = WebviewUrl::App(format!("{}.html", kind.label()).into());
+/// Actualiza el título nativo de las ventanas abiertas al cambiar el idioma.
+pub fn apply_titles(app: &AppHandle, lang: UiLanguage) {
+    for kind in WindowKind::ALL {
+        if let Some(w) = app.get_webview_window(kind.label()) {
+            let _ = w.set_title(kind.title(lang));
+        }
+    }
+}
+
+fn build(app: &AppHandle, kind: WindowKind, fragment: Option<&str>) -> tauri::Result<WebviewWindow> {
+    let page = match fragment {
+        Some(f) => format!("{}.html#{f}", kind.label()),
+        None => format!("{}.html", kind.label()),
+    };
+    let url = WebviewUrl::App(page.into());
+    let lang = app.state::<AppState>().store.get().general.ui_language;
     let base = WebviewWindowBuilder::new(app, kind.label(), url)
+        .title(kind.title(lang))
         .theme(Some(Theme::Dark))
         .background_color(BG);
     let builder = match kind {
         WindowKind::ClipNotes => {
             let s = app.state::<AppState>().store.get().clipnotes;
-            base.title("ClipNotes")
-                .inner_size(s.window_width as f64, s.window_height as f64)
+            let (w, h) = app
+                .try_state::<ClipNotesState>()
+                .and_then(|c| c.effective_size())
+                .unwrap_or((s.window_width, s.window_height));
+            // Sin atajos de navegador (F5/Ctrl+R recargarían la página y perderían el editor).
+            // Copiar/pegar y demás atajos de edición no se ven afectados.
+            base.browser_accelerator_keys(false)
+                .inner_size(w as f64, h as f64)
                 .min_inner_size(300.0, 300.0)
                 .decorations(false)
                 .skip_taskbar(true)
@@ -74,29 +124,27 @@ fn build(app: &AppHandle, kind: WindowKind) -> tauri::Result<WebviewWindow> {
                 .maximizable(false)
                 .minimizable(false)
         }
-        WindowKind::Translator => base
-            .title("AgentCompanion — Traductor")
-            .inner_size(560.0, 440.0)
-            .min_inner_size(420.0, 320.0)
-            .decorations(false)
-            .skip_taskbar(true)
-            .visible(false)
-            .focused(false)
-            .maximizable(false)
-            .minimizable(false)
-            .center(),
-        WindowKind::Converter => base
-            .title("AgentCompanion — Convertir a Markdown")
-            .inner_size(760.0, 540.0)
-            .min_inner_size(560.0, 400.0)
-            .center(),
-        WindowKind::Settings => base
-            .title("AgentCompanion — Configuración")
-            .inner_size(900.0, 640.0)
-            .min_inner_size(720.0, 480.0)
-            .center(),
+        WindowKind::Translator => {
+            let s = app.state::<AppState>().store.get().translator;
+            let (w, h) = app
+                .try_state::<crate::translator::TranslatorState>()
+                .map(|t| t.effective_size())
+                .unwrap_or((s.window_width, s.window_height));
+            // Sin atajos de navegador (F5/Ctrl+R recargarían la página y perderían el texto).
+            base.browser_accelerator_keys(false)
+                .inner_size(w as f64, h as f64)
+                .min_inner_size(420.0, 320.0)
+                .decorations(false)
+                .skip_taskbar(true)
+                .visible(false)
+                .focused(false)
+                .maximizable(false)
+                .minimizable(false)
+                .center()
+        }
+        WindowKind::Converter => base.inner_size(760.0, 540.0).min_inner_size(560.0, 400.0).center(),
+        WindowKind::Settings => base.inner_size(900.0, 640.0).min_inner_size(720.0, 480.0).center(),
         WindowKind::About => base
-            .title("AgentCompanion — Acerca de")
             .inner_size(480.0, 460.0)
             .resizable(false)
             .maximizable(false)
@@ -110,7 +158,28 @@ fn build(app: &AppHandle, kind: WindowKind) -> tauri::Result<WebviewWindow> {
 pub fn get_or_create(app: &AppHandle, kind: WindowKind) -> tauri::Result<WebviewWindow> {
     match app.get_webview_window(kind.label()) {
         Some(w) => Ok(w),
-        None => build(app, kind),
+        None => build(app, kind, None),
+    }
+}
+
+/// Abre Configuración en una pestaña (`general`, `hotkeys`, `clipnotes`, …).
+pub fn show_settings_tab(app: &AppHandle, tab: &str) {
+    let tab: String = tab.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let label = WindowKind::Settings.label();
+    let result = match app.get_webview_window(label) {
+        Some(w) => {
+            let _ = app.emit_to(label, SETTINGS_OPEN_TAB, &tab);
+            Ok(w)
+        }
+        None => build(app, WindowKind::Settings, Some(&tab)),
+    };
+    match result {
+        Ok(w) => {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        Err(e) => tracing::error!(error = %e, "no se pudo abrir Configuración"),
     }
 }
 
@@ -129,6 +198,10 @@ pub fn show(app: &AppHandle, kind: WindowKind) {
         show_clipnotes(app);
         return;
     }
+    if kind == WindowKind::Translator {
+        crate::translator::show(app);
+        return;
+    }
     match get_or_create(app, kind) {
         Ok(w) => {
             let _ = w.unminimize();
@@ -144,7 +217,7 @@ pub fn toggle_clipnotes(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(WindowKind::ClipNotes.label())
         && w.is_visible().unwrap_or(false)
     {
-        let _ = w.hide();
+        clipnotes::hide_webview(app, &w);
         return;
     }
     let recently_blurred = app
@@ -172,6 +245,7 @@ fn show_clipnotes(app: &AppHandle) {
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
+    clipnotes::notify_shown(app);
 }
 
 /// Coloca la ventana en la esquina superior derecha del área de trabajo del monitor donde está
@@ -188,6 +262,11 @@ pub fn position_top_right(app: &AppHandle, w: &WebviewWindow) {
     let scale = m.scale_factor();
     let margin = (EDGE_MARGIN * scale).round() as i32;
     let cfg = app.state::<AppState>().store.get().clipnotes;
+    // Último tamaño conocido (puede no estar aún en disco: se guarda con debounce al ocultar).
+    let (width, height) = app
+        .state::<ClipNotesState>()
+        .effective_size()
+        .unwrap_or((cfg.window_width, cfg.window_height));
 
     let place = |w: &WebviewWindow| {
         let size = w.outer_size().unwrap_or_default();
@@ -198,7 +277,7 @@ pub fn position_top_right(app: &AppHandle, w: &WebviewWindow) {
     // Primero al monitor destino (Windows reescala la ventana si cambia el DPI), luego tamaño, luego
     // la posición definitiva con el tamaño real.
     place(w);
-    let _ = w.set_size(LogicalSize::new(cfg.window_width as f64, cfg.window_height as f64));
+    let _ = w.set_size(LogicalSize::new(width as f64, height as f64));
     place(w);
 }
 
@@ -217,10 +296,25 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     match event {
         WindowEvent::CloseRequested { api, .. } if kind.is_persistent() => {
             api.prevent_close();
+            if kind == WindowKind::ClipNotes {
+                remember_clipnotes_size(window);
+            } else if kind == WindowKind::Translator
+                && let (Ok(inner), Ok(scale)) = (window.inner_size(), window.scale_factor())
+            {
+                crate::translator::remember_size(window.app_handle(), inner, scale);
+            }
             let _ = window.hide();
+            if kind == WindowKind::Translator {
+                crate::translator::notify_hidden(window.app_handle());
+            }
         }
         WindowEvent::Focused(false) if kind == WindowKind::ClipNotes => {
+            // Con un diálogo/editor abierto (o el selector de carpeta) no se oculta.
+            if window.state::<ClipNotesState>().is_modal() {
+                return;
+            }
             if window.is_visible().unwrap_or(false) {
+                remember_clipnotes_size(window);
                 let _ = window.hide();
                 if let Ok(mut g) = window.state::<AppState>().clipnotes_hidden_on_blur.lock() {
                     *g = Some(Instant::now());
@@ -240,5 +334,29 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             }
         }
         _ => {}
+    }
+}
+
+fn remember_clipnotes_size(window: &Window) {
+    if let (Ok(inner), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+        clipnotes::remember_size(window.app_handle(), inner, scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_follow_language() {
+        for kind in WindowKind::ALL {
+            assert!(kind.title(UiLanguage::Es).len() > 3);
+            assert!(kind.title(UiLanguage::En).len() > 3);
+        }
+        assert_eq!(WindowKind::Settings.title(UiLanguage::En), "AgentCompanion — Settings");
+        assert_eq!(
+            WindowKind::Settings.title(UiLanguage::Es),
+            "AgentCompanion — Configuración"
+        );
     }
 }

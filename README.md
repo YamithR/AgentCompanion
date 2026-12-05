@@ -8,7 +8,7 @@ Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo
 
 | Módulo | Qué hace | Atajo por defecto |
 |---|---|---|
-| **ClipNotes** | Lanzador de snippets: carpeta de notas `.txt`, búsqueda instantánea, clic = copiar al portapapeles, crear/editar/renombrar/eliminar. | `Ctrl+Alt+N` |
+| **ClipNotes** | Lanzador de snippets: carpeta de notas (`.txt`, `.md` y las extensiones que configure), búsqueda instantánea por nombre y contenido, clic = copiar al portapapeles, crear/editar/renombrar/eliminar (a la Papelera). | `Ctrl+Alt+N` |
 | **Traductor** | Español ↔ inglés. Offline por defecto (OPUS-MT sobre CTranslate2), online opcional (DeepL / Azure Translator) con caída automática al motor offline. Traduce también el texto seleccionado en cualquier app. | `Ctrl+Alt+T` (selección), `Ctrl+Alt+Shift+T` (ventana) |
 | **Convertidor a Markdown** | PDF, DOCX, PPTX, XLSX/ODS, HTML, CSV, TXT, JSON, XML, EML, MSG e imágenes → Markdown. OCR local **por página** y de imágenes embebidas. | — |
 | **Extractor de pantalla** | Selección de una región de pantalla → OCR → portapapeles (opción "traducir"). | `Ctrl+Alt+O` |
@@ -21,18 +21,49 @@ Cada fase termina con un MSI instalable.
 
 | Fase | Contenido | Versión | Estado |
 |---|---|---|---|
-| 1 | Fundación: workspace, `ac-core`, app Tauri con bandeja, single-instance, autoarranque, Configuración y Acerca de, i18n es/en, `xtask fetch` / `build-worker`, CI con MSI esqueleto. **Spike nativo:** worker con ort + oar-ocr + ct2rs + pdfium funcionando instalado desde el MSI en una VM limpia sin internet. | 0.0.x | En curso |
-| 2 | ClipNotes con paridad completa + correcciones, búsqueda y CRUD, migración de la config antigua. | 0.1 | Pendiente |
+| 1 | Fundación: workspace, `ac-core`, app Tauri con bandeja, single-instance, autoarranque, Configuración y Acerca de, i18n es/en, `xtask fetch` / `build-worker`, CI con MSI esqueleto. **Spike nativo:** worker con ort + oar-ocr + ct2rs + pdfium funcionando instalado desde el MSI en una VM limpia sin internet. | 0.1.0 | Hecha |
+| 2 | ClipNotes con paridad completa + correcciones, búsqueda y CRUD, migración de la config antigua; diagnóstico y logs (ORT silenciado). | 0.1.1 | Hecha (pendiente de prueba manual sobre la instalación) |
 | 3 | Traductor: motores online con cadena, timeout y *generation id*; Ct2Engine offline; términos protegidos; historial; captura de selección. | 0.2 | Pendiente |
 | 4 | Convertidor con texto nativo (PDF con capa de texto, Office, HTML, correo…), normalizador, cola, corpus dorado. | 0.3 | Pendiente |
 | 5 | OCR: PaddleEngine, páginas escaneadas/mixtas, imágenes embebidas, imágenes sueltas; benchmark de CER antes de congelar modelos. | 0.4 | Pendiente |
 | 6 | Extractor de pantalla (overlay por monitor) y firma de código. | 1.0 | Pendiente |
 | 7 | Layout/tablas en escaneados, EPUB, DOC/PPT antiguos, adjuntos MSG recursivos, `gtx` opt-in, aviso de actualizaciones. | 1.1 | Pendiente |
 
+## Uso de ClipNotes
+
+1. La primera vez, la ventana pide **elegir la carpeta de notas** (o se toma la de ClipNotes-Windows si se importó su configuración). Se puede cambiar en *Configuración → ClipNotes*, junto con las extensiones visibles, "ocultar extensiones" y "siempre al frente".
+2. Clic o `Enter` sobre una nota = copia su texto (sin espacios al principio/final) al portapapeles; se muestra "Copiado" y la ventana se oculta. `Enter` sobre una carpeta entra en ella.
+3. Escribir en la caja de búsqueda filtra por nombre y por contenido en toda la biblioteca, sin distinguir mayúsculas ni tildes (`cafe` encuentra `café`). Los nombres que coinciden salen primero; las coincidencias de contenido muestran un fragmento.
+4. Clic derecho: Copiar, Editar, Renombrar, Mostrar en el Explorador, Eliminar. El botón `+` crea nota o carpeta; el engranaje abre la configuración de ClipNotes.
+
+Atajos dentro de la ventana:
+
+| Tecla | Acción |
+|---|---|
+| `↑` `↓` / `RePág` `AvPág` | Mover la selección |
+| `Enter` | Copiar la nota / entrar en la carpeta |
+| `Esc` | Borrar la búsqueda; con la búsqueda vacía, ocultar la ventana |
+| `Retroceso` (búsqueda vacía) / `Alt+←` | Subir a la carpeta padre (deshabilitado en la raíz) |
+| `Ctrl+F` | Ir a la búsqueda |
+| `Ctrl+N` / `Ctrl+Shift+N` | Nueva nota / nueva carpeta |
+| `Ctrl+E` | Editar la nota seleccionada (en el editor: `Ctrl+S` guarda, `Esc` cierra) |
+| `F2` | Renombrar |
+| `Supr` (búsqueda vacía) | Eliminar (a la Papelera, con confirmación) |
+
+Reglas de datos:
+
+- **Nunca se borra de forma permanente**: eliminar envía el archivo o la carpeta a la Papelera de reciclaje.
+- La navegación y todas las operaciones están **confinadas a la carpeta raíz** (incluidos `..`, junctions y enlaces simbólicos que apunten fuera).
+- **Codificación:** se leen UTF-8 (con o sin BOM), UTF-16 LE/BE con BOM y, si el UTF-8 no es válido, Windows-1252. Al guardar se conserva la codificación y el salto de línea dominante (CRLF/LF) del archivo; si el texto no cabe en Windows-1252 se guarda como UTF-8 con BOM. Las notas nuevas se crean en UTF-8 con extensión `.txt` si el nombre no trae una extensión permitida.
+- Un archivo que no se puede decodificar sin pérdida se abre **solo lectura** (no se reescribe). Si la nota cambió en disco mientras se editaba, al guardar se avisa y se ofrece *Recargar* o *Sobrescribir*.
+- Los archivos ocultos/de sistema, los que empiezan por `.` o `~$` y las extensiones no permitidas no se listan. Las notas de más de 2 MiB no se abren.
+- El tamaño de la ventana se recuerda (se guarda una sola vez al ocultarla, no en cada redimensionado).
+
 ## Estructura del repositorio
 
 ```
 crates/ac-core/          rutas, settings, logging, i18n, importación de la config de ClipNotes
+crates/ac-clipnotes/     biblioteca de notas: listado, lectura/escritura con codificación, búsqueda, CRUD confinado
 apps/desktop/src-tauri/  app de bandeja (Tauri 2)  — paquete `agentcompanion`
 apps/desktop/ui/         frontend TypeScript + Vite + Svelte 5
 apps/worker/             ac-worker.exe: roles `ocr` y `mt`, CLI `selftest` y `convert`
@@ -101,7 +132,7 @@ Comprobaciones (las mismas que CI, ver `.github/workflows/ci.yml`):
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo deny check licenses        # cargo install cargo-deny --locked
+cargo deny check licenses bans sources   # cargo install cargo-deny --locked
 ```
 
 Avisos de terceros: `cargo install cargo-about --locked --features cli` y luego `cargo xtask notices` (ejecuta `cargo about generate about.hbs --locked --fail` y deja `THIRD-PARTY-NOTICES.txt` y `MODELS-NOTICE.txt` en `vendor/licenses/`, que el MSI instala en `licenses\`).
@@ -126,6 +157,8 @@ ac-worker convert informe.pdf -o out\           # CLI de lotes / regresión
 | Claves de DeepL / Azure | Administrador de credenciales de Windows |
 | Programa, DLL y modelos | `C:\Program Files\AgentCompanion\` (solo lectura; la app nunca escribe aquí) |
 
+- Las notas de ClipNotes viven en la carpeta que elija el usuario; la app solo guarda su ruta en `settings.json`.
+- Logs: por defecto `info` con ONNX Runtime en `warn`; la variable `AC_LOG` (sintaxis `tracing`, p. ej. `AC_LOG=debug`) lo cambia. *Acerca de → Copiar diagnóstico* copia las últimas 200 líneas de escritorio y 40 de workers.
 - En el primer arranque se importa `%APPDATA%\clipnotes-windows\config.json` (ruta de notas, `strip`, atajo) si existe.
 - **Desinstalar conserva los datos del usuario.** Para borrarlos del todo, elimine las dos carpetas `AgentCompanion` de `%APPDATA%` y `%LOCALAPPDATA%`.
 - Al desactivar el autoarranque se elimina la entrada de `HKCU\...\Run`.

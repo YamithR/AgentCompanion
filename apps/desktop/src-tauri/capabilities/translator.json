@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "translator",
+  "description": "Ventana del traductor: muestra texto ajeno (selección capturada, respuestas del motor online), así que solo recibe lo que usa: núcleo, ventana y escribir texto en el portapapeles (Copiar / copia automática).",
+  "windows": ["translator"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-close",
+    "core:window:allow-set-focus",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "clipboard-manager:allow-write-text"
+  ]
+}

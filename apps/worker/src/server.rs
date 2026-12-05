@@ -2,12 +2,20 @@
 //! (pdfium no es thread-safe; cancelar = matar el proceso). Las respuestas salen por el hilo escritor.
 //!
 //! Comandos:
-//! - todos: `ping` → `{pong, version, role, mt_available}`; `shutdown` → `{}` y termina.
+//! - todos: `ping` → `{pong, version, role, mt_available, mt_models}`, donde
+//!   `mt_models = {"es-en": {installed, loaded}, "en-es": {..}}` (`installed`: los archivos del modelo
+//!   están en disco; `loaded`: ya está cargado en este proceso). Un par está listo para traducir sin
+//!   error si `mt_available && installed`. `shutdown` → `{}` y termina.
 //! - `ocr`: `ocr_image {path}` → `{lines:[{text,bbox,confidence}], text, ms}`;
 //!   `pdf_text {path, page?}` → `{pages:[{index,width_pt,height_pt,text}]}`;
 //!   `pdf_render {path, page?, dpi?, out}` → `{out, width, height}` (PNG);
 //!   `ocr_pdf_page {path, page?, dpi?}` → como `ocr_image`.
-//! - `mt`: `translate {text, src, tgt}` → `{text, ms}`.
+//! - `mt`: `translate {text, src, tgt}` → `{text, ms}`;
+//!   `translate_batch {segments:[..], src, tgt}` → `{translations:[..], ms}` (mismo orden y longitud;
+//!   cada segmento conserva sus saltos de línea; todas las líneas van juntas al modelo);
+//!   `mt_load {src, tgt}` → `{loaded:true, ms}` (precarga el modelo).
+//! - Solo con la variable de entorno `AC_WORKER_DEBUG_CMDS=1` (pruebas del gestor de workers):
+//!   `debug_sleep {ms}` → `{slept_ms}` y `debug_exit {code?}` (termina el proceso sin responder).
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -45,12 +53,19 @@ impl Role {
     }
 }
 
+/// Variable de entorno que habilita los comandos `debug_*` (solo pruebas).
+pub const DEBUG_CMDS_ENV: &str = "AC_WORKER_DEBUG_CMDS";
+
+/// Máximo de segmentos por `translate_batch` (el cliente parte lotes mayores).
+pub const MAX_BATCH_SEGMENTS: usize = 4096;
+
 pub struct State {
     role: Role,
     res: Resources,
     ocr: Option<PaddleEngine>,
     pdf: Option<PdfEngine>,
     mt: HashMap<(String, String), mt::Translator>,
+    debug_cmds: bool,
 }
 
 impl State {
@@ -61,7 +76,21 @@ impl State {
             ocr: None,
             pdf: None,
             mt: HashMap::new(),
+            debug_cmds: std::env::var(DEBUG_CMDS_ENV).is_ok_and(|v| v == "1"),
         }
+    }
+
+    fn mt_models(&self) -> Value {
+        let mut m = Map::new();
+        for (src, tgt) in mt::PAIRS {
+            let installed = mt::model_installed(&self.res.mt_dir(src, tgt));
+            let loaded = self.mt.contains_key(&(src.to_string(), tgt.to_string()));
+            m.insert(
+                format!("{src}-{tgt}"),
+                json!({"installed": installed, "loaded": loaded}),
+            );
+        }
+        Value::Object(m)
     }
 
     fn ocr_engine(&mut self) -> Result<&mut PaddleEngine, ProtoError> {
@@ -112,8 +141,19 @@ impl State {
                 out.insert("version".into(), json!(ac_core::VERSION));
                 out.insert("role".into(), json!(self.role.as_str()));
                 out.insert("mt_available".into(), json!(mt::AVAILABLE));
+                out.insert("mt_models".into(), self.mt_models());
             }
             (_, "shutdown") => {}
+            (_, "debug_sleep") if self.debug_cmds => {
+                let ms = req.u64_arg("ms", 0)?;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                out.insert("slept_ms".into(), json!(ms));
+            }
+            (_, "debug_exit") if self.debug_cmds => {
+                let code = req.u64_arg("code", 3)?;
+                tracing::warn!(code, "debug_exit: saliendo sin responder");
+                std::process::exit(code as i32);
+            }
             (Role::Ocr, "ocr_image") => {
                 let path = PathBuf::from(req.str_arg("path")?);
                 let img = image::open(&path)
@@ -157,6 +197,34 @@ impl State {
                 out.insert("text".into(), json!(translated));
                 out.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
             }
+            (Role::Mt, "translate_batch") => {
+                let segments = segments_arg(req)?;
+                let src = req.str_arg("src")?.to_string();
+                let tgt = req.str_arg("tgt")?.to_string();
+                let t = Instant::now();
+                // Se valida el par (y se carga el modelo) aunque el lote venga vacío.
+                let tr = self.translator(&src, &tgt)?;
+                let translations = if segments.is_empty() {
+                    Vec::new()
+                } else {
+                    tr.translate_batch(&segments)?
+                };
+                tracing::debug!(
+                    segments = segments.len(),
+                    ms = t.elapsed().as_millis() as u64,
+                    "lote MT"
+                );
+                out.insert("translations".into(), json!(translations));
+                out.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
+            }
+            (Role::Mt, "mt_load") => {
+                let src = req.str_arg("src")?.to_string();
+                let tgt = req.str_arg("tgt")?.to_string();
+                let t = Instant::now();
+                self.translator(&src, &tgt)?;
+                out.insert("loaded".into(), json!(true));
+                out.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
+            }
             (role, cmd) => {
                 return Err(ProtoError::new(
                     "unknown_cmd",
@@ -178,6 +246,29 @@ impl State {
         out.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
         Ok(())
     }
+}
+
+/// `segments`: lista de textos (como mucho [`MAX_BATCH_SEGMENTS`]).
+fn segments_arg(req: &Request) -> Result<Vec<String>, ProtoError> {
+    let arr = req
+        .args
+        .get("segments")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProtoError::new("bad_request", "falta la lista 'segments'"))?;
+    if arr.len() > MAX_BATCH_SEGMENTS {
+        return Err(ProtoError::new(
+            "bad_request",
+            format!("demasiados segmentos ({} > {MAX_BATCH_SEGMENTS})", arr.len()),
+        ));
+    }
+    arr.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| ProtoError::new("bad_request", format!("segments[{i}] debe ser texto")))
+        })
+        .collect()
 }
 
 /// Bucle principal: lee stdin línea a línea hasta EOF o `shutdown`.
@@ -267,6 +358,65 @@ mod tests {
         assert_eq!(s.handle(&r).unwrap_err().code, "bad_request");
         let r = Request::parse(r#"{"id":1,"cmd":"translate","text":"a","src":"es","tgt":"en"}"#).unwrap();
         assert_eq!(s.handle(&r).unwrap_err().code, "mt_unavailable");
+    }
+
+    #[test]
+    fn ping_reports_mt_models() {
+        let mut s = state(Role::Mt);
+        let body = s.handle(&Request::parse(r#"{"id":1,"cmd":"ping"}"#).unwrap()).unwrap();
+        assert_eq!(body["mt_models"]["es-en"], json!({"installed": false, "loaded": false}));
+        assert_eq!(body["mt_models"]["en-es"]["installed"], json!(false));
+    }
+
+    #[test]
+    fn translate_batch_validates_args() {
+        let mut s = state(Role::Mt);
+        let bad = [
+            r#"{"id":1,"cmd":"translate_batch","src":"es","tgt":"en"}"#,
+            r#"{"id":1,"cmd":"translate_batch","segments":"a","src":"es","tgt":"en"}"#,
+            r#"{"id":1,"cmd":"translate_batch","segments":["a",2],"src":"es","tgt":"en"}"#,
+            r#"{"id":1,"cmd":"translate_batch","segments":["a"],"src":"es"}"#,
+        ];
+        for b in bad {
+            assert_eq!(
+                s.handle(&Request::parse(b).unwrap()).unwrap_err().code,
+                "bad_request",
+                "{b}"
+            );
+        }
+        let r = Request::parse(r#"{"id":1,"cmd":"translate_batch","segments":["a"],"src":"es","tgt":"fr"}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap_err().code, "unsupported_pair");
+        let r = Request::parse(r#"{"id":1,"cmd":"translate_batch","segments":[],"src":"es","tgt":"en"}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap_err().code, "mt_unavailable");
+        let r = Request::parse(r#"{"id":1,"cmd":"mt_load","src":"es","tgt":"en"}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap_err().code, "mt_unavailable");
+        let mut s = state(Role::Ocr);
+        let r = Request::parse(r#"{"id":1,"cmd":"translate_batch","segments":[],"src":"es","tgt":"en"}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap_err().code, "unknown_cmd");
+    }
+
+    #[test]
+    fn too_many_segments_rejected() {
+        let mut s = state(Role::Mt);
+        let segs = vec![""; MAX_BATCH_SEGMENTS + 1];
+        let line = json!({"id":1,"cmd":"translate_batch","segments":segs,"src":"es","tgt":"en"}).to_string();
+        assert_eq!(
+            s.handle(&Request::parse(&line).unwrap()).unwrap_err().code,
+            "bad_request"
+        );
+    }
+
+    #[test]
+    fn debug_cmds_are_hidden_by_default() {
+        let mut s = state(Role::Mt);
+        s.debug_cmds = false;
+        let r = Request::parse(r#"{"id":1,"cmd":"debug_sleep","ms":1}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap_err().code, "unknown_cmd");
+        let r = Request::parse(r#"{"id":1,"cmd":"debug_exit"}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap_err().code, "unknown_cmd");
+        s.debug_cmds = true;
+        let r = Request::parse(r#"{"id":1,"cmd":"debug_sleep","ms":1}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap()["slept_ms"], json!(1));
     }
 
     #[test]

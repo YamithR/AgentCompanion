@@ -115,9 +115,14 @@ impl PaddleEngine {
             max_candidates: 3000,
             ..TextDetectionConfig::default()
         };
+        // Con una `OrtSessionConfig` propia, oar-ocr no fija el nivel de log de la sesión: se pide
+        // Warning (2) explícitamente para que ORT no emita los `info` de optimización del grafo
+        // ("Removing initializer…", "Reserving memory in BFCArena…"). El filtro de tracing
+        // (`ac_core::logging::ORT_QUIET_DIRECTIVES`) los descarta igualmente si llegaran.
         let session = OrtSessionConfig::new()
             .with_intra_threads(INTRA_THREADS)
-            .with_inter_threads(1);
+            .with_inter_threads(1)
+            .with_log_severity_level(2);
         let ocr = OAROCRBuilder::new(det, rec, dict)
             .text_detection_config(det_cfg)
             .with_document_image_orientation_classification(doc_ori)

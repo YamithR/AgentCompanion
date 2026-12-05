@@ -4,13 +4,13 @@ Los tres proyectos de origen están clonados en la raíz del repositorio (ignora
 
 ## ClipNotes-Windows (Electron) — estado: funciona
 
-| # | Fallo | Referencia | Regla en AgentCompanion | Prueba |
-|---|---|---|---|---|
-| CN-1 | Al listar, lee el **contenido** de todos los archivos (`readFileSync`) dentro de un único `try`; un archivo bloqueado o ilegible lanza y **corta la lista entera** (el `catch {}` vacío oculta el error). | `ClipNotes-Windows/main.js:180-199` (`getFiles`) | Listado por nivel **solo con metadatos**; el contenido se lee al copiar/buscar. Un error por archivo se registra y se omite ese archivo, nunca la lista. | Unitaria (`ac-clipnotes`): archivo bloqueado en la carpeta. |
-| CN-2 | "Volver" puede **salir de la carpeta raíz** configurada. | `ClipNotes-Windows/renderer/app.js:128-133` | Navegación confinada a la raíz con `canonicalize` (cubre `..`, junctions, enlaces simbólicos). En la raíz, "Volver" está deshabilitado. | Unitaria: confinamiento. |
-| CN-3 | "Siempre al frente" no se aplica hasta reiniciar. | — | Los cambios de configuración de ventana se aplican en caliente. | Manual. |
-| CN-4 | Si falla el registro del atajo global, el atajo **se pierde** (ni el nuevo ni el anterior quedan activos). | — | Registrar el nuevo **antes** de soltar el anterior; si falla, revertir y mostrar el conflicto. | Unitaria (parser) + manual. |
-| CN-5 | Escribe la configuración en disco **en cada evento de resize**. | — | Escritura atómica (`fsx::write_atomic`) con **debounce**. | Unitaria (`ac-core`). |
+| # | Fallo | Referencia | Regla en AgentCompanion | Prueba | Estado (0.1.1) |
+|---|---|---|---|---|---|
+| CN-1 | Al listar, lee el **contenido** de todos los archivos (`readFileSync`) dentro de un único `try`; un archivo bloqueado o ilegible lanza y **corta la lista entera** (el `catch {}` vacío oculta el error). | `ClipNotes-Windows/main.js:180-199` (`getFiles`) | Listado por nivel **solo con metadatos**; el contenido se lee al copiar/buscar. Un error por archivo se registra y se omite ese archivo, nunca la lista. | Unitaria (`ac-clipnotes`): archivo bloqueado en la carpeta. | **Corregido.** `Library::list` usa solo `read_dir` + metadatos; verificado en vivo con un archivo bloqueado en exclusiva (se lista; al copiar/editar da "bloqueado"). |
+| CN-2 | "Volver" puede **salir de la carpeta raíz** configurada. | `ClipNotes-Windows/renderer/app.js:128-133` | Navegación confinada a la raíz con `canonicalize` (cubre `..`, junctions, enlaces simbólicos). En la raíz, "Volver" está deshabilitado. | Unitaria: confinamiento. | **Corregido.** Rutas con `..`, absolutas, UNC o junctions hacia fuera → `outsideRoot` (pruebas de `ac-clipnotes`); "Volver"/`Retroceso` deshabilitados en la raíz (verificado en vivo). |
+| CN-3 | "Siempre al frente" no se aplica hasta reiniciar. | — | Los cambios de configuración de ventana se aplican en caliente. | Manual. | **Corregido en código** (`save_settings` → `apply_clipnotes_always_on_top`); falta verificación manual en la app instalada. |
+| CN-4 | Si falla el registro del atajo global, el atajo **se pierde** (ni el nuevo ni el anterior quedan activos). | — | Registrar el nuevo **antes** de soltar el anterior; si falla, revertir y mostrar el conflicto. | Unitaria (parser) + manual. | **Corregido** (fase 1, `hotkeys.rs` con rollback y pruebas). El atajo importado de la config antigua se valida y, si no es válido, se usa `Ctrl+Alt+N`. Falta verificación manual de conflicto real. |
+| CN-5 | Escribe la configuración en disco **en cada evento de resize**. | — | Escritura atómica (`fsx::write_atomic`) con **debounce**. | Unitaria (`ac-core`). | **Corregido.** El tamaño solo se observa al ocultar/cerrar y se escribe una vez (debounce 600 ms) si cambió; verificado en vivo (redimensionar no escribe; ocultar escribe una vez). Pruebas en `apps/desktop/src-tauri/src/clipnotes.rs`. |
 
 ## MarkItDown-UI (Electron + Python) — estado: inconsistente
 

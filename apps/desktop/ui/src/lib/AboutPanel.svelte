@@ -1,13 +1,23 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type AppInfo } from './api';
-  import { t } from './i18n.svelte';
+  import { api, onWorkerStatus, translator, type AppInfo, type WorkerInfo } from './api';
+  import { t, workerStatusText } from './i18n.svelte';
 
   let info = $state<AppInfo | null>(null);
+  let worker = $state<WorkerInfo | null>(null);
   let message = $state<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
-  onMount(async () => {
-    info = await api.getAppInfo();
+  onMount(() => {
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      info = await api.getAppInfo();
+      translator
+        .workerStatus()
+        .then((w) => (worker = w))
+        .catch(() => {});
+      unlisten = await onWorkerStatus((w) => (worker = w));
+    })();
+    return () => unlisten?.();
   });
 
   async function copyDiagnostics() {
@@ -51,6 +61,9 @@
       <h3>{t('about.system')}</h3>
       <div class="faint mono">{info.os}</div>
       <div class="faint mono">Tauri {info.tauriVersion} · WebView2 {info.webviewVersion ?? '?'}</div>
+      {#if worker}
+        <div class="faint mono" title={worker.exe}>{t('about.worker')}: {workerStatusText(worker)}</div>
+      {/if}
     </div>
   {/if}
 

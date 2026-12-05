@@ -40,6 +40,16 @@ pub fn normalize(s: &mut Settings) {
     s.translator.source_lang = s.translator.source_lang.trim().to_ascii_lowercase();
     s.translator.target_lang = s.translator.target_lang.trim().to_ascii_lowercase();
     s.translator.azure_region = s.translator.azure_region.trim().to_string();
+    // Términos protegidos: sin espacios sobrantes, sin vacíos y sin duplicados (sin distinguir mayúsculas,
+    // como los aplica `TermProtector`); se conserva la primera grafía.
+    let mut seen = std::collections::HashSet::new();
+    s.translator.protected_terms = s
+        .translator
+        .protected_terms
+        .iter()
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
+        .collect();
     s.clipnotes.extensions = s
         .clipnotes
         .extensions
@@ -61,11 +71,33 @@ pub fn normalize(s: &mut Settings) {
 }
 
 /// Valida todo salvo los atajos (los valida y registra [`crate::hotkeys::HotkeyManager`]).
+/// Máximo de términos protegidos y de caracteres por término.
+pub const MAX_PROTECTED_TERMS: usize = 500;
+pub const MAX_PROTECTED_TERM_CHARS: usize = 100;
+
 pub fn validate(s: &Settings) -> Result<(), FieldError> {
     if let Some(root) = &s.clipnotes.root
         && !root.is_dir()
     {
         return Err(err("clipnotes.root", "folderNotFound"));
+    }
+    validate_rest(s)
+}
+
+/// Como [`validate`], pero la carpeta de ClipNotes solo se comprueba si cambió respecto a
+/// `previous`: una carpeta ya guardada que ahora no está disponible (USB, red) no impide guardar
+/// otros ajustes; ClipNotes la muestra como «carpeta no disponible».
+pub fn validate_change(s: &Settings, previous: &Settings) -> Result<(), FieldError> {
+    if s.clipnotes.root == previous.clipnotes.root {
+        validate_rest(s)
+    } else {
+        validate(s)
+    }
+}
+
+fn validate_rest(s: &Settings) -> Result<(), FieldError> {
+    if s.clipnotes.extensions.iter().any(|e| !is_valid_extension(e)) {
+        return Err(err("clipnotes.extensions", "invalidExtension"));
     }
     if !(300..=4000).contains(&s.clipnotes.window_width) {
         return Err(err("clipnotes.windowWidth", "outOfRange"));
@@ -86,8 +118,21 @@ pub fn validate(s: &Settings) -> Result<(), FieldError> {
     if t.online_engine == OnlineEngine::Azure && t.azure_region.is_empty() {
         return Err(err("translator.azureRegion", "required"));
     }
+    if !(300..=4000).contains(&t.window_width) {
+        return Err(err("translator.windowWidth", "outOfRange"));
+    }
+    if !(300..=4000).contains(&t.window_height) {
+        return Err(err("translator.windowHeight", "outOfRange"));
+    }
     if t.history_size > 1000 {
         return Err(err("translator.historySize", "outOfRange"));
+    }
+    if t.protected_terms.len() > MAX_PROTECTED_TERMS
+        || t.protected_terms
+            .iter()
+            .any(|x| x.chars().count() > MAX_PROTECTED_TERM_CHARS)
+    {
+        return Err(err("translator.protectedTerms", "outOfRange"));
     }
     if let Some(out) = &s.converter.output_dir
         && !out.is_absolute()
@@ -95,6 +140,13 @@ pub fn validate(s: &Settings) -> Result<(), FieldError> {
         return Err(err("converter.outputDir", "notAbsolute"));
     }
     Ok(())
+}
+
+/// Extensión de nota válida (ya normalizada: minúsculas, sin punto): `[a-z0-9_+-]{1,16}`.
+pub fn is_valid_extension(e: &str) -> bool {
+    (1..=16).contains(&e.len())
+        && e.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'-'))
 }
 
 #[cfg(test)]
@@ -124,6 +176,28 @@ mod tests {
     }
 
     #[test]
+    fn protected_terms_are_normalized_and_bounded() {
+        let mut s = Settings::default();
+        s.translator.protected_terms = vec![
+            "  MV  Nordic   Sea ".into(),
+            "".into(),
+            "   ".into(),
+            "mv nordic sea".into(),
+            "COCTG".into(),
+        ];
+        normalize(&mut s);
+        assert_eq!(
+            s.translator.protected_terms,
+            vec!["MV Nordic Sea".to_string(), "COCTG".into()]
+        );
+        assert!(validate(&s).is_ok());
+        s.translator.protected_terms = vec!["x".repeat(MAX_PROTECTED_TERM_CHARS + 1)];
+        assert_eq!(validate(&s).unwrap_err().field, "translator.protectedTerms");
+        s.translator.protected_terms = (0..=MAX_PROTECTED_TERMS).map(|i| format!("t{i}")).collect();
+        assert_eq!(validate(&s).unwrap_err().code, "outOfRange");
+    }
+
+    #[test]
     fn rejects_bad_values() {
         let mut s = Settings::default();
         s.clipnotes.root = Some(PathBuf::from(r"Z:\no\existe\nunca"));
@@ -143,8 +217,50 @@ mod tests {
         assert_eq!(validate(&s).unwrap_err().field, "translator.azureRegion");
 
         let mut s = Settings::default();
+        s.clipnotes.extensions = vec!["txt".into(), "m d".into()];
+        assert_eq!(validate(&s).unwrap_err().code, "invalidExtension");
+
+        let mut s = Settings::default();
+        s.translator.window_width = 100;
+        assert_eq!(validate(&s).unwrap_err().field, "translator.windowWidth");
+
+        let mut s = Settings::default();
+        s.translator.window_height = 9000;
+        assert_eq!(validate(&s).unwrap_err().field, "translator.windowHeight");
+
+        let mut s = Settings::default();
         s.converter.output_dir = Some(PathBuf::from("relativa"));
         assert_eq!(validate(&s).unwrap_err().code, "notAbsolute");
+    }
+
+    #[test]
+    fn extension_rules() {
+        for ok in ["txt", "c", "c++", "tar-gz", "my_ext", "ps1"] {
+            assert!(is_valid_extension(ok), "{ok}");
+        }
+        for bad in ["", "TXT", ".txt", "a b", "a/b", "ñ", "abcdefghijklmnopq"] {
+            assert!(!is_valid_extension(bad), "{bad}");
+        }
+        let mut s = Settings::default();
+        s.clipnotes.extensions = Vec::new();
+        assert_eq!(validate(&s), Ok(()), "lista vacía = todos los archivos");
+    }
+
+    #[test]
+    fn unchanged_missing_root_does_not_block_other_settings() {
+        let mut previous = Settings::default();
+        previous.clipnotes.root = Some(PathBuf::from(r"Z:\no\existe\nunca"));
+        let mut s = previous.clone();
+        s.general.ui_language = ac_core::settings::UiLanguage::En;
+        assert_eq!(validate_change(&s, &previous), Ok(()));
+        // Una carpeta nueva inexistente sí se rechaza.
+        let mut s2 = Settings::default();
+        s2.clipnotes.root = Some(PathBuf::from(r"Z:\otra\nunca"));
+        assert_eq!(validate_change(&s2, &previous).unwrap_err().code, "folderNotFound");
+        // Y el resto de reglas se siguen aplicando.
+        let mut s3 = previous.clone();
+        s3.translator.target_lang = "auto".into();
+        assert_eq!(validate_change(&s3, &previous).unwrap_err().code, "invalidLanguage");
     }
 
     #[test]

@@ -20,6 +20,13 @@ serde_json.workspace = true
 
 [dependencies]
 ac-core.workspace = true
+ac-clipnotes.workspace = true
+ac-translate.workspace = true
+ac-workerhost.workspace = true
+ac-selection.workspace = true
+tokio = { workspace = true, features = ["time", "sync", "macros", "rt"] }
+tokio-util.workspace = true
+async-trait.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

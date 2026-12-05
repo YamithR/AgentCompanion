@@ -2,13 +2,17 @@
 resolver = "3"
 members = [
     "crates/ac-core",
+    "crates/ac-clipnotes",
+    "crates/ac-selection",
+    "crates/ac-workerhost",
+    "crates/ac-translate",
     "apps/desktop/src-tauri",
     "apps/worker",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 authors = ["Yamith Romero"]
@@ -16,6 +20,12 @@ repository = "https://github.com/YamithR/AgentCompanion"
 
 [workspace.dependencies]
 ac-core = { path = "crates/ac-core" }
+ac-clipnotes = { path = "crates/ac-clipnotes" }
+ac-selection = { path = "crates/ac-selection" }
+ac-workerhost = { path = "crates/ac-workerhost" }
+ac-translate = { path = "crates/ac-translate" }
+# ac-workerhost: procesos hijo, E/S async y temporizadores (MIT); misma versión que ya trae Tauri.
+tokio = { version = "1.54.1", default-features = false }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +35,27 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 directories = "6"
 tempfile = "3"
+# ac-clipnotes: papelera de reciclaje (MIT), Windows-1252 (Apache-2.0 OR MIT), plegado de diacríticos (MIT/Apache-2.0).
+trash = { version = "5.4.0", default-features = false, features = ["coinit_apartmentthreaded"] }
+encoding_rs = "0.8.44"
+unicode-normalization = "0.1.26"
+
+# ac-selection: Win32 (UI Automation, portapapeles, SendInput). MIT OR Apache-2.0; misma versión que ya trae Tauri.
+windows = "0.62.2"
+
+# ac-translate: cancelación (MIT), trait async con objetos dinámicos (MIT OR Apache-2.0), regex (MIT OR Apache-2.0),
+# detección de idioma (MIT), HTTP con rustls + ring y verificador de certificados del sistema (MIT OR Apache-2.0 / ISC),
+# Credential Manager vía keyring-core + windows-native-keyring-store (MIT OR Apache-2.0).
+tokio-util = { version = "0.7.20", default-features = false }
+async-trait = "0.1.92"
+regex = "1.13.2"
+whatlang = "0.18.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "system-proxy"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+keyring-core = "1.1.0"
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [profile.release]
 lto = "thin"

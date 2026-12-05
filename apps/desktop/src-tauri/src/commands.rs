@@ -71,7 +71,7 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Setti
     // Campos que la UI no gestiona.
     new.legacy_imported = previous.legacy_imported;
     validate::normalize(&mut new);
-    validate::validate(&new).map_err(|error| SaveError::Validation { error })?;
+    validate::validate_change(&new, &previous).map_err(|error| SaveError::Validation { error })?;
 
     let mut warnings: Vec<SaveWarning> = Vec::new();
     {
@@ -103,19 +103,24 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Setti
             accelerator: None,
         });
     }
-    if saved.general.ui_language != previous.general.ui_language
-        && let Err(e) = tray::rebuild(&app, saved.general.ui_language)
-    {
-        warnings.push(SaveWarning {
-            code: "trayFailed",
-            detail: e.to_string(),
-            action: None,
-            accelerator: None,
-        });
+    if saved.general.ui_language != previous.general.ui_language {
+        windows::apply_titles(&app, saved.general.ui_language);
+        if let Err(e) = tray::rebuild(&app, saved.general.ui_language) {
+            warnings.push(SaveWarning {
+                code: "trayFailed",
+                detail: e.to_string(),
+                action: None,
+                accelerator: None,
+            });
+        }
     }
     if saved.clipnotes.always_on_top != previous.clipnotes.always_on_top {
         windows::apply_clipnotes_always_on_top(&app, saved.clipnotes.always_on_top);
     }
+    // Abrir la biblioteca puede bloquear (unidad de red): nunca en el hilo principal. Si la UI de
+    // ClipNotes pide el estado antes de que termine, `clipnotes_state` espera a esta apertura.
+    crate::clipnotes::apply_settings_in_background(&app, saved.clipnotes.clone());
+    crate::translator::apply_settings(&app, &previous.translator, &saved.translator);
     if let Err(e) = app.emit(SETTINGS_CHANGED, &saved) {
         tracing::warn!(error = %e, "no se pudo emitir settings-changed");
     }
@@ -258,9 +263,28 @@ pub fn copy_diagnostics(app: AppHandle, state: State<'_, AppState>) -> Result<St
             );
         }
     }
-    let _ = writeln!(out, "\n--- Últimas 200 líneas de log ---");
-    out.push_str(&tail_recent(&state.paths.logs_dir(), 200));
-    out.push('\n');
+    let _ = writeln!(out, "{}", crate::translator::diagnostics_line(&app));
+    let (desktop_n, worker_n) = (
+        ac_core::logging::DIAG_DESKTOP_LINES,
+        ac_core::logging::DIAG_WORKER_LINES,
+    );
+    let tail = tail_recent(&state.paths.logs_dir(), desktop_n, worker_n);
+    let (desktop_hdr, worker_hdr, empty) = match settings.general.ui_language {
+        ac_core::settings::UiLanguage::En => (
+            format!("Desktop log (last {desktop_n} lines)"),
+            format!("Worker log (last {worker_n} lines)"),
+            "(empty)",
+        ),
+        ac_core::settings::UiLanguage::Es => (
+            format!("Log de escritorio (últimas {desktop_n} líneas)"),
+            format!("Log de workers (últimas {worker_n} líneas)"),
+            "(vacío)",
+        ),
+    };
+    for (hdr, body) in [(desktop_hdr, &tail.desktop), (worker_hdr, &tail.worker)] {
+        let _ = writeln!(out, "\n--- {hdr} ---");
+        let _ = writeln!(out, "{}", if body.is_empty() { empty } else { body });
+    }
     app.clipboard().write_text(out.clone()).map_err(|e| e.to_string())?;
     Ok(out)
 }
@@ -307,17 +331,32 @@ pub async fn pick_folder(
 }
 
 /// Abre un módulo/ventana por nombre (`settings`, `about`, `converter`, `translator`, `clipnotes`).
+/// `tab` (solo Configuración) elige la pestaña inicial.
+///
+/// Asíncrono a propósito: crear una ventana WebView2 desde un comando síncrono (hilo principal)
+/// bloquea la app en Windows (la ventana se queda en `about:blank`).
 #[tauri::command]
-pub fn show_window(app: AppHandle, label: String) -> Result<(), String> {
+pub async fn show_window(app: AppHandle, label: String, tab: Option<String>) -> Result<(), String> {
     let kind = WindowKind::from_label(&label).ok_or_else(|| format!("ventana desconocida: {label}"))?;
-    windows::show(&app, kind);
+    match (kind, tab) {
+        (WindowKind::Settings, Some(tab)) => windows::show_settings_tab(&app, &tab),
+        _ => windows::show(&app, kind),
+    }
     Ok(())
 }
 
 /// Oculta (persistentes) o cierra (bajo demanda) la ventana que llama.
 #[tauri::command]
-pub fn close_current_window(window: WebviewWindow) -> Result<(), String> {
+pub fn close_current_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     match WindowKind::from_label(window.label()) {
+        Some(WindowKind::ClipNotes) => {
+            crate::clipnotes::hide_webview(&app, &window);
+            Ok(())
+        }
+        Some(WindowKind::Translator) => {
+            crate::translator::hide(&app, &window);
+            Ok(())
+        }
         Some(k) if k.is_persistent() => window.hide().map_err(|e| e.to_string()),
         _ => window.close().map_err(|e| e.to_string()),
     }

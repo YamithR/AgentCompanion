@@ -1,0 +1,32 @@
+[package]
+name = "ac-translate"
+description = "Traducción de AgentCompanion: segmentación, términos protegidos, cadena de motores (online → offline), claves y historial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ac-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["time", "sync", "macros", "rt"] }
+tokio-util.workspace = true
+async-trait.workspace = true
+regex.workspace = true
+whatlang.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+keyring-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["time", "sync", "macros", "rt", "rt-multi-thread", "net", "io-util"] }

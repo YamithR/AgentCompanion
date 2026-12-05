@@ -3,10 +3,13 @@
 //! Este proceso **no** carga código ML nativo: OCR, conversión y traducción offline viven en el
 //! worker `ac-worker` (sidecar). Aquí solo hay bandeja, ventanas, atajos y configuración.
 
+pub mod clipnotes;
 pub mod commands;
 pub mod hotkeys;
+pub mod offline;
 pub mod state;
 pub mod system;
+pub mod translator;
 pub mod tray;
 pub mod validate;
 pub mod windows;
@@ -40,9 +43,8 @@ fn on_hotkey(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
     tracing::debug!(%action, "atajo pulsado");
     match action {
         HotkeyAction::ClipNotes => windows::toggle_clipnotes(app),
-        HotkeyAction::Translator => windows::show(app, WindowKind::Translator),
-        // Captura de la selección: fase 3. De momento abre el traductor.
-        HotkeyAction::TranslateSelection => windows::show(app, WindowKind::Translator),
+        HotkeyAction::Translator => translator::toggle(app),
+        HotkeyAction::TranslateSelection => translator::translate_selection(app),
         HotkeyAction::ScreenOcr => tracing::info!("extractor de pantalla: disponible en una versión futura"),
     }
 }
@@ -57,6 +59,7 @@ fn import_legacy_once(store: &SettingsStore) {
         let imported = file.as_deref().is_some_and(|f| legacy::import_clipnotes(s, f));
         s.legacy_imported = true;
         if imported {
+            sanitize_imported_hotkey(&mut s.hotkeys);
             tracing::info!(file = ?file, "configuración de ClipNotes importada");
         }
     });
@@ -65,11 +68,31 @@ fn import_legacy_once(store: &SettingsStore) {
     }
 }
 
+/// El ClipNotes antiguo aceptaba atajos que el gestor actual rechaza (`F9` sin modificador,
+/// `Shift+A`, `Ctrl+Shift+!`…). Uno inválido dejaría ClipNotes sin atajo y haría fallar cada
+/// guardado de Configuración: se canoniza si es válido o se vuelve al predeterminado.
+fn sanitize_imported_hotkey(h: &mut ac_core::settings::Hotkeys) {
+    match hotkeys::normalize(&h.clipnotes) {
+        Ok(Some(canonical)) => h.clipnotes = canonical,
+        Ok(None) => {}
+        Err(e) => {
+            let fallback = ac_core::settings::Hotkeys::default().clipnotes;
+            tracing::warn!(imported = %h.clipnotes, error = ?e, %fallback, "atajo de ClipNotes importado no válido; se usa el predeterminado");
+            h.clipnotes = fallback;
+        }
+    }
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
+    // Antes de precrear ventanas: la del traductor lee su tamaño de este estado.
+    translator::init(&handle);
     tray::create(&handle)?;
     windows::precreate(&handle);
     commands::register_startup_hotkeys(&handle);
+    // La biblioteca de ClipNotes se abre fuera del hilo principal (la raíz puede ser una unidad
+    // de red lenta o desconectada).
+    clipnotes::apply_settings_in_background(&handle, handle.state::<AppState>().store.get().clipnotes);
     let autostart = handle.state::<AppState>().store.get().general.autostart;
     if let Err(e) = system::sync_autostart(&handle, autostart) {
         tracing::error!(error = %e, "no se pudo sincronizar el autoarranque");
@@ -132,6 +155,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(clipnotes::ClipNotesState::new(&store.get().clipnotes))
         .manage(AppState::new(store, paths))
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
@@ -146,6 +170,33 @@ pub fn run() {
             commands::pick_folder,
             commands::show_window,
             commands::close_current_window,
+            clipnotes::clipnotes_state,
+            clipnotes::clipnotes_pick_root,
+            clipnotes::clipnotes_list,
+            clipnotes::clipnotes_read,
+            clipnotes::clipnotes_open_note,
+            clipnotes::clipnotes_copy,
+            clipnotes::clipnotes_search,
+            clipnotes::clipnotes_create_note,
+            clipnotes::clipnotes_create_folder,
+            clipnotes::clipnotes_save,
+            clipnotes::clipnotes_rename,
+            clipnotes::clipnotes_delete,
+            clipnotes::clipnotes_open_in_explorer,
+            clipnotes::clipnotes_set_modal,
+            clipnotes::clipnotes_open_settings,
+            translator::translator_key_status,
+            translator::translator_set_key,
+            translator::translator_clear_key,
+            translator::translator_next_generation,
+            translator::translate,
+            translator::translate_cancel,
+            translator::translator_history,
+            translator::translator_history_clear,
+            translator::translator_test_engine,
+            translator::translator_worker_status,
+            translator::translator_worker_reset,
+            translator::translator_take_selection,
         ])
         .setup(setup)
         .on_window_event(windows::on_window_event)
@@ -159,15 +210,41 @@ pub fn run() {
         }
     };
 
-    app.run(|_app, event| match event {
+    app.run(|app, event| match event {
         // Cerrar la última ventana no termina la app: solo "Salir" en la bandeja (app.exit).
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         RunEvent::Exit => {
             tracing::info!("AgentCompanion terminando");
+            translator::shutdown(app);
             if let Ok(mut g) = LOG_GUARD.lock() {
                 g.take();
             }
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ac_core::settings::Hotkeys;
+
+    #[test]
+    fn imported_hotkey_is_validated() {
+        let default = Hotkeys::default().clipnotes;
+        for bad in ["F9", "Shift+A", "Ctrl+Shift+!", "Ctrl+ "] {
+            let mut h = Hotkeys {
+                clipnotes: bad.into(),
+                ..Hotkeys::default()
+            };
+            sanitize_imported_hotkey(&mut h);
+            assert_eq!(h.clipnotes, default, "{bad:?}");
+        }
+        let mut h = Hotkeys {
+            clipnotes: "alt+ctrl+keym".into(),
+            ..Hotkeys::default()
+        };
+        sanitize_imported_hotkey(&mut h);
+        assert_eq!(h.clipnotes, "Ctrl+Alt+M");
+    }
 }
