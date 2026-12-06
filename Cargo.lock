@@ -20,7 +20,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
 name = "ac-clipnotes"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ac-core",
  "anyhow",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "ac-convert"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ac-core",
  "calamine",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "ac-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -69,8 +69,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-ocr"
+version = "0.3.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-selection"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -82,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "ac-translate"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ac-core",
  "anyhow",
@@ -105,8 +114,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-winocr"
+version = "0.3.1"
+dependencies = [
+ "png",
+ "thiserror 2.0.21",
+ "windows",
+ "windows-future",
+]
+
+[[package]]
 name = "ac-worker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ab_glyph",
  "ac-core",
@@ -125,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "ac-workerhost"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -144,7 +163,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentcompanion"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ac-clipnotes",
  "ac-convert",
@@ -4097,6 +4116,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocr-bench"
+version = "0.3.1"
+dependencies = [
+ "ab_glyph",
+ "ac-winocr",
+ "anyhow",
+ "image",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "windows",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7734,7 +7767,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "flate2",

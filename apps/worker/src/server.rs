@@ -7,7 +7,9 @@
 //!   están en disco; `loaded`: ya está cargado en este proceso). Un par está listo para traducir sin
 //!   error si `mt_available && installed`. `shutdown` → `{}` y termina.
 //! - `ocr`: `ocr_image {path}` → `{lines:[{text,bbox,confidence}], text, ms}`;
-//!   `pdf_text {path, page?}` → `{pages:[{index,width_pt,height_pt,text}]}`;
+//!   `pdf_text {path, page?}` → `{pages:[{index,width_pt,height_pt,text}]}` (límites: `limit_pages`
+//!   sin `page` si hay más de `pdf::MAX_PAGES_PER_REQUEST` páginas; `limit_lines` si el texto supera
+//!   `pdf::MAX_TEXT_LINES_PER_REQUEST` líneas);
 //!   `pdf_render {path, page?, dpi?, out}` → `{out, width, height}` (PNG);
 //!   `ocr_pdf_page {path, page?, dpi?}` → como `ocr_image`.
 //! - `mt`: `translate {text, src, tgt}` → `{text, ms}`;
@@ -26,7 +28,7 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 
 use crate::ocr::{OcrEngine, PaddleEngine};
-use crate::pdf::PdfEngine;
+use crate::pdf::{self, PdfEngine};
 use crate::protocol::{ProtoError, Request, Writer, error_response, ok_response};
 use crate::resources::Resources;
 use crate::{mt, ocr};
@@ -58,6 +60,28 @@ pub const DEBUG_CMDS_ENV: &str = "AC_WORKER_DEBUG_CMDS";
 
 /// Máximo de segmentos por `translate_batch` (el cliente parte lotes mayores).
 pub const MAX_BATCH_SEGMENTS: usize = 4096;
+
+/// `page` opcional (índice desde 0). Un valor fuera del rango de `i32` es `bad_request`, no se trunca.
+fn optional_page_arg(req: &Request) -> Result<Option<i32>, ProtoError> {
+    match req.args.get("page") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => page_arg(req).map(Some),
+    }
+}
+
+/// `page` obligatorio con valor por defecto 0 (índice desde 0, rango `i32`).
+fn page_arg(req: &Request) -> Result<i32, ProtoError> {
+    let p = req.u64_arg("page", 0)?;
+    i32::try_from(p).map_err(|_| ProtoError::new("bad_request", "'page' fuera de rango"))
+}
+
+/// Convierte un error de PDF: los límites conservan su código (`limit_pages`, `limit_lines`).
+fn pdf_error(e: anyhow::Error) -> ProtoError {
+    match e.downcast::<pdf::LimitExceeded>() {
+        Ok(l) => ProtoError::new(l.code, l.message),
+        Err(e) => ProtoError::internal(e),
+    }
+}
 
 pub struct State {
     role: Role,
@@ -162,8 +186,8 @@ impl State {
             }
             (Role::Ocr, "pdf_text") => {
                 let path = PathBuf::from(req.str_arg("path")?);
-                let page = req.args.get("page").and_then(Value::as_u64).map(|p| p as i32);
-                let pages = self.pdf_engine()?.extract_text(&path, page)?;
+                let page = optional_page_arg(req)?;
+                let pages = self.pdf_engine()?.extract_text(&path, page).map_err(pdf_error)?;
                 out.insert(
                     "pages".into(),
                     serde_json::to_value(pages).map_err(anyhow::Error::from)?,
@@ -172,9 +196,9 @@ impl State {
             (Role::Ocr, "pdf_render") => {
                 let path = PathBuf::from(req.str_arg("path")?);
                 let dst = PathBuf::from(req.str_arg("out")?);
-                let page = req.u64_arg("page", 0)? as i32;
+                let page = page_arg(req)?;
                 let dpi = req.u64_arg("dpi", 300)? as f32;
-                let img = self.pdf_engine()?.render_page(&path, page, dpi)?;
+                let img = self.pdf_engine()?.render_page(&path, page, dpi).map_err(pdf_error)?;
                 img.save(&dst)
                     .map_err(|e| ProtoError::new("io", format!("{}: {e}", dst.display())))?;
                 out.insert("out".into(), json!(dst));
@@ -183,9 +207,9 @@ impl State {
             }
             (Role::Ocr, "ocr_pdf_page") => {
                 let path = PathBuf::from(req.str_arg("path")?);
-                let page = req.u64_arg("page", 0)? as i32;
+                let page = page_arg(req)?;
                 let dpi = req.u64_arg("dpi", 300)? as f32;
-                let img = self.pdf_engine()?.render_page(&path, page, dpi)?;
+                let img = self.pdf_engine()?.render_page(&path, page, dpi).map_err(pdf_error)?;
                 self.ocr_into(&img, &mut out)?;
             }
             (Role::Mt, "translate") => {
@@ -417,6 +441,27 @@ mod tests {
         s.debug_cmds = true;
         let r = Request::parse(r#"{"id":1,"cmd":"debug_sleep","ms":1}"#).unwrap();
         assert_eq!(s.handle(&r).unwrap()["slept_ms"], json!(1));
+    }
+
+    #[test]
+    fn page_argument_is_validated_not_truncated() {
+        let r = Request::parse(r#"{"id":1,"cmd":"pdf_text","path":"x.pdf","page":4294967296}"#).unwrap();
+        assert_eq!(page_arg(&r).unwrap_err().code, "bad_request");
+        let r = Request::parse(r#"{"id":1,"cmd":"pdf_text","path":"x.pdf","page":"uno"}"#).unwrap();
+        assert_eq!(optional_page_arg(&r).unwrap_err().code, "bad_request");
+        let r = Request::parse(r#"{"id":1,"cmd":"pdf_text","path":"x.pdf"}"#).unwrap();
+        assert_eq!(optional_page_arg(&r).unwrap(), None);
+        let r = Request::parse(r#"{"id":1,"cmd":"pdf_text","path":"x.pdf","page":3}"#).unwrap();
+        assert_eq!(optional_page_arg(&r).unwrap(), Some(3));
+    }
+
+    #[test]
+    fn pdf_limits_keep_their_code_over_the_protocol() {
+        let e: anyhow::Error = pdf::check_page_count(u32::MAX).unwrap_err().into();
+        assert_eq!(pdf_error(e).code, "limit_pages");
+        let e: anyhow::Error = pdf::check_text_lines(usize::MAX).unwrap_err().into();
+        assert_eq!(pdf_error(e).code, "limit_lines");
+        assert_eq!(pdf_error(anyhow::anyhow!("otro")).code, "internal");
     }
 
     #[test]

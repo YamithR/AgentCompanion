@@ -62,6 +62,7 @@ pub fn normalize(s: &mut Settings) {
             HotkeyAction::TranslateSelection => &mut s.hotkeys.translate_selection,
             HotkeyAction::Translator => &mut s.hotkeys.translator,
             HotkeyAction::ScreenOcr => &mut s.hotkeys.screen_ocr,
+            HotkeyAction::Converter => &mut s.hotkeys.converter,
         };
         if let Ok(c) = hotkeys::normalize(slot) {
             *slot = c.unwrap_or_default();
@@ -162,12 +163,14 @@ mod tests {
         s.translator.target_lang = " ES ".into();
         s.hotkeys.clipnotes = "alt+ctrl+keym".into();
         s.hotkeys.screen_ocr = "N".into(); // inválido: se conserva
+        s.hotkeys.converter = "control+alt+keyc".into();
         s.clipnotes.extensions = vec![".MD".into(), " ".into(), "txt".into()];
         normalize(&mut s);
         assert_eq!(s.clipnotes.root, None);
         assert_eq!(s.translator.target_lang, "es");
         assert_eq!(s.hotkeys.clipnotes, "Ctrl+Alt+M");
         assert_eq!(s.hotkeys.screen_ocr, "N");
+        assert_eq!(s.hotkeys.converter, "Ctrl+Alt+C");
         assert_eq!(s.clipnotes.extensions, vec!["md", "txt"]);
     }
 

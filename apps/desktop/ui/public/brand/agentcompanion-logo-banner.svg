@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" fill="none">
+  <defs>
+    <linearGradient id="bannerBg" x1="0" y1="0" x2="1200" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F141C" />
+      <stop offset="50%" stop-color="#161E29" />
+      <stop offset="100%" stop-color="#0E1726" />
+    </linearGradient>
+
+    <radialGradient id="bannerGlowLeft" cx="20%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#4CC2FF" stop-opacity="0.22" />
+      <stop offset="60%" stop-color="#0284C7" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#0F141C" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="bannerGlowRight" cx="78%" cy="40%" r="45%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#0F141C" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="badgeBg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B" />
+      <stop offset="55%" stop-color="#141B24" />
+      <stop offset="100%" stop-color="#0D1219" />
+    </linearGradient>
+
+    <linearGradient id="rimStroke" x1="80" y1="24" x2="432" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60CDFF" stop-opacity="0.6" />
+      <stop offset="40%" stop-color="#475569" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.3" />
+    </linearGradient>
+
+    <linearGradient id="cRing" x1="100" y1="112" x2="390" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" />
+      <stop offset="50%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+
+    <linearGradient id="prowLight" x1="168" y1="108" x2="256" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="65%" stop-color="#E2E8F0" />
+      <stop offset="100%" stop-color="#94A3B8" />
+    </linearGradient>
+
+    <linearGradient id="prowCyan" x1="256" y1="108" x2="344" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" />
+      <stop offset="50%" stop-color="#4CC2FF" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+
+    <linearGradient id="wordmarkCyan" x1="600" y1="140" x2="1080" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" />
+      <stop offset="50%" stop-color="#4CC2FF" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+
+    <linearGradient id="waveLine" x1="0" y1="0" x2="710" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4CC2FF" stop-opacity="0.90" />
+      <stop offset="60%" stop-color="#22D3EE" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0" />
+    </linearGradient>
+
+    <filter id="cyanGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Banner Canvas -->
+  <rect width="1200" height="400" rx="28" fill="url(#bannerBg)" />
+  <rect width="1200" height="400" rx="28" fill="url(#bannerGlowLeft)" />
+  <rect width="1200" height="400" rx="28" fill="url(#bannerGlowRight)" />
+  <rect x="1.5" y="1.5" width="1197" height="397" rx="26.5" stroke="#2D3A4B" stroke-width="2" />
+
+  <!-- Subtle background nautical coordinate grid -->
+  <g opacity="0.14" stroke="#60CDFF" stroke-width="1">
+    <line x1="0" y1="76" x2="1200" y2="76" stroke-dasharray="4 10" />
+    <line x1="0" y1="324" x2="1200" y2="324" stroke-dasharray="4 10" />
+    <circle cx="220" cy="200" r="158" stroke-dasharray="2 8" />
+    <circle cx="220" cy="200" r="196" stroke-dasharray="2 14" />
+  </g>
+
+  <!-- Scaled Icon Emblem on Left -->
+  <g transform="translate(82, 62) scale(0.54)">
+    <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#badgeBg)" />
+    <rect x="26" y="26" width="460" height="460" rx="106" stroke="url(#rimStroke)" stroke-width="3.5" />
+    <circle cx="256" cy="256" r="186" stroke="#334155" stroke-width="1.8" stroke-dasharray="3 13" opacity="0.75" />
+    <line x1="256" y1="56" x2="256" y2="74" stroke="#60CDFF" stroke-width="3.5" stroke-linecap="round" />
+    <line x1="256" y1="438" x2="256" y2="454" stroke="#475569" stroke-width="2.5" stroke-linecap="round" />
+    <line x1="58" y1="256" x2="74" y2="256" stroke="#475569" stroke-width="2.5" stroke-linecap="round" />
+    <line x1="438" y1="256" x2="454" y2="256" stroke="#475569" stroke-width="2.5" stroke-linecap="round" />
+
+    <g filter="url(#cyanGlow)">
+      <path d="M 374 157 A 154 154 0 1 0 374 355" stroke="url(#cRing)" stroke-width="13" stroke-linecap="round" opacity="0.95" />
+    </g>
+    <circle cx="374" cy="157" r="9" fill="#0F172A" stroke="#7DD3FC" stroke-width="4" />
+    <circle cx="374" cy="355" r="9" fill="#0F172A" stroke="#38BDF8" stroke-width="4" />
+
+    <polygon points="256,112 164,352 216,324 256,204" fill="url(#prowLight)" />
+    <polygon points="256,112 348,352 296,324 256,204" fill="url(#prowCyan)" />
+    <polygon points="256,204 216,324 256,300" fill="#CBD5E1" opacity="0.45" />
+    <polygon points="256,204 296,324 256,300" fill="#0369A1" opacity="0.55" />
+    <polygon points="212,292 256,274 300,292 293,308 256,292 219,308" fill="#60CDFF" opacity="0.95" />
+
+    <g filter="url(#cyanGlow)">
+      <path d="M 256 218 L 264 242 L 288 250 L 264 258 L 256 282 L 248 258 L 224 250 L 248 242 Z" fill="#FFFFFF" />
+    </g>
+  </g>
+
+  <!-- Wordmark + Maritime Divider + Capabilities Tagline -->
+  <g transform="translate(396, 0)">
+    <text x="0" y="186" font-family="'Segoe UI Variable Display', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="78" font-weight="700" letter-spacing="-1.5" fill="#F8FAFC">Agent<tspan fill="url(#wordmarkCyan)">Companion</tspan></text>
+
+    <!-- Stylized nautical wave & horizon rule (clears 'g' descender cleanly) -->
+    <path d="M 2 226 L 194 226 Q 212 216 230 226 T 266 226 L 710 226" stroke="url(#waveLine)" stroke-width="2.5" stroke-linecap="round" fill="none" />
+
+    <!-- Feature pills / tagline -->
+    <text x="2" y="268" font-family="'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif" font-size="18" font-weight="600" letter-spacing="3.5" fill="#94A3B8">MARITIME UTILITY SUITE</text>
+
+    <!-- 4 module chips -->
+    <g transform="translate(2, 294)" font-family="'Cascadia Mono', 'Segoe UI', monospace" font-size="14" font-weight="500">
+      <rect x="0" y="0" width="114" height="32" rx="7" fill="#1E293B" stroke="#334155" />
+      <circle cx="17" cy="16" r="3.5" fill="#4CC2FF" />
+      <text x="29" y="21" fill="#E2E8F0">ClipNotes</text>
+
+      <rect x="126" y="0" width="124" height="32" rx="7" fill="#1E293B" stroke="#334155" />
+      <circle cx="143" cy="16" r="3.5" fill="#22D3EE" />
+      <text x="155" y="21" fill="#E2E8F0">Translator</text>
+
+      <rect x="262" y="0" width="110" height="32" rx="7" fill="#1E293B" stroke="#334155" />
+      <circle cx="279" cy="16" r="3.5" fill="#6CCB5F" />
+      <text x="291" y="21" fill="#E2E8F0">Doc / MD</text>
+
+      <rect x="384" y="0" width="122" height="32" rx="7" fill="#1E293B" stroke="#334155" />
+      <circle cx="401" cy="16" r="3.5" fill="#7DD3FC" />
+      <text x="413" y="21" fill="#E2E8F0">Local OCR</text>
+    </g>
+  </g>
+</svg>

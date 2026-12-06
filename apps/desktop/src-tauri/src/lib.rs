@@ -47,6 +47,7 @@ fn on_hotkey(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
         HotkeyAction::Translator => translator::toggle(app),
         HotkeyAction::TranslateSelection => translator::translate_selection(app),
         HotkeyAction::ScreenOcr => tracing::info!("extractor de pantalla: disponible en una versión futura"),
+        HotkeyAction::Converter => windows::show(app, WindowKind::Converter),
     }
 }
 
@@ -198,6 +199,8 @@ pub fn run() {
             translator::translator_take_selection,
             converter::converter_state,
             converter::converter_start,
+            converter::converter_start_confirmed,
+            converter::converter_discard_pending,
             converter::converter_cancel,
             converter::converter_retry,
             converter::converter_pick_files,

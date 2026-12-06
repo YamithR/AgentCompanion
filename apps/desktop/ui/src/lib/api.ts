@@ -6,7 +6,7 @@ export type UiLanguage = 'es' | 'en';
 export type OnlineEngine = 'none' | 'gtx';
 export type OutputNaming = 'stemThenFullName' | 'fullName';
 export type ScreenOcrMode = 'fast' | 'accurate';
-export type HotkeyAction = 'clipnotes' | 'translateSelection' | 'translator' | 'screenOcr';
+export type HotkeyAction = 'clipnotes' | 'translateSelection' | 'translator' | 'screenOcr' | 'converter';
 
 export interface Settings {
   schemaVersion: number;
@@ -195,7 +195,10 @@ export type InvalidNameCode =
 export type ClipError =
   | { kind: 'notFound' }
   | { kind: 'outsideRoot' }
-  | { kind: 'alreadyExists' }
+  /** `detail`: ruta relativa del elemento que ya existe. */
+  | { kind: 'alreadyExists'; detail?: string }
+  /** Nunca se reemplaza (destino carpeta, o carpeta sobre archivo): la UI no ofrece sobrescribir. */
+  | { kind: 'cannotReplace'; detail?: string }
   | { kind: 'invalidName'; detail: InvalidNameCode }
   | { kind: 'tooLarge' }
   | { kind: 'locked' }
@@ -226,8 +229,9 @@ export const clipnotes = {
   /** `expected = null` sobrescribe sin comprobar cambios externos. */
   save: (rel: string, content: string, expected: string | null, libGen?: number) =>
     invoke<SavedNote>('clipnotes_save', { rel, content, expected, libGen }),
-  rename: (rel: string, newName: string, libGen?: number) =>
-    invoke<Entry>('clipnotes_rename', { rel, newName, libGen }),
+  /** `overwrite = true` solo después de que el usuario confirme el reemplazo del destino listado. */
+  rename: (rel: string, newName: string, libGen?: number, overwrite?: boolean) =>
+    invoke<Entry>('clipnotes_rename', { rel, newName, libGen, overwrite }),
   remove: (rel: string, libGen?: number) => invoke<void>('clipnotes_delete', { rel, libGen }),
   openInExplorer: (rel: string) => invoke<void>('clipnotes_open_in_explorer', { rel }),
   setModal: (open: boolean) => invoke<void>('clipnotes_set_modal', { open }),
@@ -450,10 +454,34 @@ export const CONVERTER_PROGRESS = 'converter-progress';
 export const CONVERTER_JOB_DONE = 'converter-job-done';
 export const CONVERTER_JOB_NOTICE = 'converter-job-notice';
 
+/** Archivo de la lista de riesgo (supera el umbral de tamaño antes de convertir). */
+export interface RiskFile {
+  path: string;
+  size: number;
+}
+
+/** Respuesta de `converter_start`: arranca o pide confirmar por archivos grandes. */
+export type StartOutcome =
+  | { status: 'started'; job: number }
+  | {
+      status: 'needsConfirmation';
+      pending: number;
+      token: string;
+      files: RiskFile[];
+      thresholdBytes: number;
+      /** Salidas existentes que se reemplazarían (solo con Sobrescribir). */
+      overwriteFiles: string[];
+    };
+
 export const converter = {
   state: () => invoke<ConverterInfo>('converter_state'),
   start: (paths: string[], options: ConvertStartOptions) =>
-    invoke<number>('converter_start', { paths, options }),
+    invoke<StartOutcome>('converter_start', { paths, options }),
+  /** `remove` = rutas de riesgo que se quitan de la cola; `[]` convierte todo. */
+  startConfirmed: (pending: number, token: string, remove: string[]) =>
+    invoke<number>('converter_start_confirmed', { pending, token, remove }),
+  discardPending: (pending: number, token: string) =>
+    invoke<void>('converter_discard_pending', { pending, token }),
   cancel: (job: number) => invoke<void>('converter_cancel', { job }),
   retry: (job: number, file: string) => invoke<number>('converter_retry', { job, file }),
   pickFiles: (title?: string, filterLabel?: string) =>

@@ -7,6 +7,66 @@ use anyhow::{Context, Result, anyhow, bail};
 use image::DynamicImage;
 use pdfium_render::prelude::*;
 
+/// Páginas máximas que una petición `pdf_text` sin `page` puede procesar. Un documento más largo
+/// se rechaza con `limit_pages` (el cliente puede pedir páginas sueltas con `page`).
+pub const MAX_PAGES_PER_REQUEST: u32 = 2_000;
+/// Líneas de texto máximas (saltos de línea incluidos) que devuelve una petición `pdf_text`.
+/// Por encima, se rechaza con `limit_lines` en vez de devolver una respuesta enorme.
+pub const MAX_TEXT_LINES_PER_REQUEST: usize = 200_000;
+/// Bytes de texto máximos (UTF-8, sin escapar) que devuelve una petición `pdf_text`. Se comprueba página
+/// a página, antes de añadir la siguiente, para que un PDF con texto enorme no llegue a serializarse
+/// entero: la respuesta, y su lectura en el host, quedan acotadas.
+pub const MAX_TEXT_BYTES_PER_REQUEST: usize = 128 * 1024 * 1024;
+
+/// Límite excedido en una petición. `code` es estable para el cliente (`limit_pages`, `limit_lines`,
+/// `limit_bytes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitExceeded {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for LimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LimitExceeded {}
+
+/// Comprueba el número de páginas de un documento completo frente a [`MAX_PAGES_PER_REQUEST`].
+pub fn check_page_count(count: u32) -> Result<(), LimitExceeded> {
+    if count > MAX_PAGES_PER_REQUEST {
+        return Err(LimitExceeded {
+            code: "limit_pages",
+            message: format!("el documento tiene {count} páginas; el máximo por petición es {MAX_PAGES_PER_REQUEST}"),
+        });
+    }
+    Ok(())
+}
+
+/// Bytes de texto acumulados frente a [`MAX_TEXT_BYTES_PER_REQUEST`]. `bytes_so_far` incluye la página.
+pub fn check_text_bytes(bytes_so_far: usize) -> Result<(), LimitExceeded> {
+    if bytes_so_far > MAX_TEXT_BYTES_PER_REQUEST {
+        return Err(LimitExceeded {
+            code: "limit_bytes",
+            message: format!("el texto supera {MAX_TEXT_BYTES_PER_REQUEST} bytes por petición"),
+        });
+    }
+    Ok(())
+}
+
+/// Suma de líneas acumulada frente a [`MAX_TEXT_LINES_PER_REQUEST`]. `lines_so_far` incluye la página.
+pub fn check_text_lines(lines_so_far: usize) -> Result<(), LimitExceeded> {
+    if lines_so_far > MAX_TEXT_LINES_PER_REQUEST {
+        return Err(LimitExceeded {
+            code: "limit_lines",
+            message: format!("el texto supera {MAX_TEXT_LINES_PER_REQUEST} líneas por petición"),
+        });
+    }
+    Ok(())
+}
+
 pub struct PdfEngine {
     pdfium: Pdfium,
 }
@@ -34,18 +94,30 @@ impl PdfEngine {
         })
     }
 
-    /// Texto nativo de todas las páginas (o de una sola si `only` es `Some`).
+    /// Texto nativo de todas las páginas (o de una sola si `only` es `Some`). Un documento con más de
+    /// [`MAX_PAGES_PER_REQUEST`] páginas sin `only`, o un texto con más de [`MAX_TEXT_LINES_PER_REQUEST`]
+    /// líneas, falla con [`LimitExceeded`] (vía `anyhow`, recuperable con `downcast_ref`).
     pub fn extract_text(&self, path: &Path, only: Option<i32>) -> Result<Vec<PdfPageText>> {
         let doc = self.open(path)?;
         let pages = doc.pages();
         let range: Vec<i32> = match only {
             Some(i) => vec![i],
-            None => (0..pages.len()).collect(),
+            None => {
+                let count = u32::try_from(pages.len()).unwrap_or(u32::MAX);
+                check_page_count(count)?;
+                (0..pages.len()).collect()
+            }
         };
         let mut out = Vec::with_capacity(range.len());
+        let mut lines = 0usize;
+        let mut bytes = 0usize;
         for i in range {
             let page = pages.get(i).map_err(|e| anyhow!("página {i}: {e}"))?;
             let text = page.text().map_err(|e| anyhow!("texto de la página {i}: {e}"))?.all();
+            lines += text.lines().count().max(1);
+            check_text_lines(lines)?;
+            bytes += text.len();
+            check_text_bytes(bytes)?;
             out.push(PdfPageText {
                 index: i,
                 width_pt: page.width().value,
@@ -133,6 +205,35 @@ pub fn minimal_pdf(lines: &[&str]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_cap_is_inclusive_and_typed() {
+        assert!(check_page_count(MAX_PAGES_PER_REQUEST).is_ok());
+        let e = check_page_count(MAX_PAGES_PER_REQUEST + 1).unwrap_err();
+        assert_eq!(e.code, "limit_pages");
+        assert!(e.message.contains("páginas"));
+    }
+
+    #[test]
+    fn line_cap_is_inclusive_and_typed() {
+        assert!(check_text_lines(MAX_TEXT_LINES_PER_REQUEST).is_ok());
+        let e = check_text_lines(MAX_TEXT_LINES_PER_REQUEST + 1).unwrap_err();
+        assert_eq!(e.code, "limit_lines");
+    }
+
+    #[test]
+    fn byte_cap_is_inclusive_and_typed() {
+        assert!(check_text_bytes(MAX_TEXT_BYTES_PER_REQUEST).is_ok());
+        let e = check_text_bytes(MAX_TEXT_BYTES_PER_REQUEST + 1).unwrap_err();
+        assert_eq!(e.code, "limit_bytes");
+    }
+
+    #[test]
+    fn limit_survives_anyhow_and_downcasts() {
+        let err: anyhow::Error = check_page_count(u32::MAX).unwrap_err().into();
+        let l = err.downcast_ref::<LimitExceeded>().expect("tipo recuperable");
+        assert_eq!(l.code, "limit_pages");
+    }
 
     fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
         hay.windows(needle.len()).position(|w| w == needle)

@@ -693,12 +693,16 @@ async fn writer_task(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<Stri
     }
 }
 
+/// Tope de una línea de respuesta del worker. Una respuesta mayor no se materializa: el lector se detiene
+/// (el worker se considera incorrecto) en vez de acumular memoria sin límite.
+const MAX_LINE_BYTES: usize = 512 * 1024 * 1024;
+
 async fn read_lines(r: impl AsyncRead + Unpin, mut on_line: impl FnMut(&str)) {
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match r.read_until(b'\n', &mut buf).await {
+        match read_line_bounded(&mut r, &mut buf, MAX_LINE_BYTES).await {
             Ok(0) => break,
             Ok(_) => {
                 let s = String::from_utf8_lossy(&buf);
@@ -712,6 +716,68 @@ async fn read_lines(r: impl AsyncRead + Unpin, mut on_line: impl FnMut(&str)) {
                 break;
             }
         }
+    }
+}
+
+/// Como `read_until(b'\n')`, pero falla con `InvalidData` en cuanto la línea supera `max` bytes.
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let (done, used) = {
+            let available = r.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(total);
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    buf.extend_from_slice(&available[..=i]);
+                    (true, i + 1)
+                }
+                None => {
+                    buf.extend_from_slice(available);
+                    (false, available.len())
+                }
+            }
+        };
+        r.consume(used);
+        total += used;
+        if buf.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "línea del worker demasiado grande",
+            ));
+        }
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_reader_splits_lines_and_caps_size() {
+        let data = b"uno\ndos\n".to_vec();
+        let mut r = BufReader::new(&data[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_line_bounded(&mut r, &mut buf, 64).await.unwrap(), 4);
+        assert_eq!(buf, b"uno\n");
+        buf.clear();
+        assert_eq!(read_line_bounded(&mut r, &mut buf, 64).await.unwrap(), 4);
+        assert_eq!(read_line_bounded(&mut r, &mut buf, 64).await.unwrap(), 0);
+
+        let big = vec![b'x'; 10_000];
+        let mut r = BufReader::new(&big[..]);
+        let mut buf = Vec::new();
+        let err = read_line_bounded(&mut r, &mut buf, 1_000).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(buf.len() < 10_000, "no se acumula la línea entera");
     }
 }
 

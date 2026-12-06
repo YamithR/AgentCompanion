@@ -68,7 +68,7 @@ Las DLL se cargan **siempre por ruta absoluta** (`Pdfium::bind_to_library(<dir>\
 - `ping`:
   ```json
   {"id":1,"cmd":"ping"}
-  {"id":1,"ok":true,"pong":true,"version":"0.3.0"}
+  {"id":1,"ok":true,"pong":true,"version":"0.3.1"}
   ```
 - Un `id` desconocido o una línea que no es JSON produce `ok:false`; el worker no termina por una petición inválida.
 - EOF en stdin = salida ordenada.
@@ -154,6 +154,12 @@ Nunca se escribe en la carpeta de instalación. Desinstalar conserva los datos d
 3. Eventos: `converter-progress` por archivo (`queued|running|done|failed|skipped`, con código de error o motivo), `converter-job-notice` si se omitieron archivos o entradas por límite, y `converter-job-done` al final.
 4. Cancelación (`converter_cancel`): se comprueba entre archivos y, dentro de `convert_file`, entre unidades de trabajo (hojas, diapositivas, páginas, entradas ZIP). La extracción de texto de un PDF en el worker se cancela mediante un `CancellationToken` por trabajo (`request_until`) y, como respaldo, tiene un tope de 120 s (`request_with_timeout`).
 5. Reintento (`converter_retry`): crea un trabajo nuevo con las opciones del trabajo original; la fila fallida queda visible.
+
+**Aviso y confirmación (0.3.1).** `converter_start` es asíncrono y devuelve `StartOutcome`: `started` con el trabajo, o `needsConfirmation` con `pending`, `token`, la lista `files` de archivos mayores de `RISK_FILE_BYTES` (70 MiB, en MiB para la UI) y `overwriteFiles` con las salidas que se reemplazarían. Los pendientes se guardan en memoria, como mucho `MAX_PENDING_STARTS` (16), y se consumen una sola vez con su token. `converter_start_confirmed(pending, token, remove[])` arranca la cola quitando las rutas indicadas, y `converter_discard_pending` descarta el inicio. ODS y XLS quedan exentos del aviso de tamaño (`exempt_from_size_warning`).
+
+**Atajo global** (`Ctrl+Alt+C`, `HotkeyAction::Converter`): `lib.rs` llama a `windows::show(app, WindowKind::Converter)`, el mismo camino que el elemento de la bandeja. Se registra con el mismo mecanismo que el resto de atajos (rollback si hay conflicto).
+
+**Escritura de salidas.** Sin `overwrite`, cada salida se publica con `fsx::write_new` (enlace duro que falla si el destino existe; respaldo con `create_new`), así que no puede reemplazarse entre la comprobación y la escritura. Con `overwrite` se usa `fsx::write_atomic`.
 
 **Fuente de PDF** (`WorkerPdfSource`): implementa `ac_convert::PdfTextSource`. Pide `pdf_text` al worker `ocr` una vez por archivo (todas las páginas) y lo cachea. Si el worker no está disponible o falla, ese archivo falla con `Io("pdf-worker: …")`, que la UI muestra como «motor de PDF no disponible». Solo hay texto nativo: las páginas sin texto se informan (`pagesWithoutText`) y no se rasterizan todavía (OCR en la fase 5).
 

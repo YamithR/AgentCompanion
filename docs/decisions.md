@@ -216,8 +216,52 @@ Reglas transversales: cualquier DTD se rechaza (sin expansión de entidades exte
 
 **Riesgos y mitigaciones.**
 - (−) Los límites no cubren aún todos los formatos: ODS y XLS se analizan con calamine, que no permite comprobar el área antes de parsear. Pendiente.
-- (−) El PDF de la app no tiene tope de páginas en el worker ni límite por línea en `read_lines`: pendiente (el worker no es propiedad del crate).
+- (−) El PDF de la app no tenía tope de páginas ni de líneas en el worker. Resuelto en la 0.3.1: `pdf_text` rechaza con `limit_pages` más de 2 000 páginas sin `page` y con `limit_lines` más de 200 000 líneas de texto (constantes en `apps/worker/src/pdf.rs`).
 - (−) Un enlace simbólico puede cambiarse entre la expansión de la carpeta y la lectura. Se reduce la ventana (comprobación justo antes de convertir), pero no se cierra; cerrarla requiere apertura sin seguir enlaces en `ac-convert`.
 - (+) Las pruebas de límites son automáticas (`tests/convert.rs`, pruebas de `html.rs`, `xlsx_sparse_huge_area_is_refused_before_allocation`) y la zip bomb se comprobó en la app debug.
 
 **Consecuencias.** Un documento que supera un límite falla solo su fila, con un código (`Limit("uncompressedBytes")`, etc.); el resto de la cola continúa.
+
+## ADR-016 — Aviso antes de convertir archivos grandes (versión 0.3.1)
+
+**Contexto.** Un PDF o DOCX de cientos de megabytes puede tardar minutos y ocupar mucha memoria en la conversión. Con la cola, el usuario no ve el coste hasta que el archivo ya está en proceso. El límite duro de `ac_convert` (200 MiB) no es un aviso: un archivo de 150 MiB se convierte sin que nadie lo sepa.
+
+**Decisión.** Antes de que un trabajo arranque, la app comprueba el tamaño de cada archivo de la cola. Los archivos que superan **70 MiB** (`RISK_FILE_BYTES`, constante única en `converter.rs`) forman una lista de riesgo. Si la lista no está vacía, `converter_start` no arranca la cola: devuelve `needsConfirmation` con la lista y un `pending` + `token`. La UI muestra el aviso con los archivos y el tamaño de cada uno, y el usuario elige:
+- **Continuar con todos**: `converter_start_confirmed(pending, token, [])`.
+- **Quitar**: `converter_start_confirmed(pending, token, rutas)`. Los archivos quitados quedan en la cola como «Quitado de la cola» (omitidos, sin convertir).
+- **Cancelar**: `converter_discard_pending(pending, token)`. No se convierte nada.
+
+Los archivos **ODS y XLS no tienen aviso**: son hojas de cálculo que se convierten completas a tablas Markdown, y el usuario pidió que no tengan límite. El límite duro de 200 MiB de `ac_convert` sigue vigente para todos los formatos como protección de memoria, no como decisión de producto.
+
+**Riesgos y mitigaciones.**
+- (−) El tamaño se comprueba al empezar; un archivo que crece después no se vuelve a evaluar. Se acepta: la conversión vuelve a leer el archivo y sus límites internos lo rechazan si es excesivo.
+- (−) Un inicio pendiente que no se confirma ni se descarta queda en memoria hasta cerrar la app. Son pocos bytes por inicio y el token evita confirmar un id reutilizado.
+- (+) Una comprobación de metadatos por archivo; no se lee ningún contenido antes de la confirmación.
+
+**Consecuencias.** `converter_start` pasa a devolver `{status: "started" | "needsConfirmation", ...}` en lugar de un número. Las pruebas están en `converter.rs` (`risk_list_flags_only_files_over_the_threshold`, `ods_and_xls_have_no_size_warning`, `start_outcome_serializes_for_the_ui`).
+
+## ADR-017 — Sobrescribir con confirmación explícita (versión 0.3.1)
+
+**Contexto.** ClipNotes nunca reemplazaba un archivo al renombrar, y el Convertidor solo sobrescribe con la opción `overwrite`. Sin embargo, un usuario que renombra «borrador» a un nombre que ya existe necesita poder hacerlo, y la única alternativa segura era cancelar. Reemplazar sin avisar pierde contenido.
+
+**Decisión.**
+- `Library::rename` sigue sin reemplazar nunca: si el destino existe devuelve `ClipError::AlreadyExists(<ruta del destino>)`.
+- `Library::rename_overwrite` reemplaza un **archivo** en una sola operación de `MoveFileExW` con `MOVEFILE_REPLACE_EXISTING` (atómica en el mismo volumen). Nunca reemplaza una carpeta.
+- La UI recibe `alreadyExists` con la ruta, muestra la confirmación con el archivo que se perderá, y solo entonces llama a `clipnotes_rename` con `overwrite: true`. Sin el flag, el backend nunca sobrescribe.
+- Las escrituras atómicas (`ac_core::fsx::write_atomic`) usan un nombre temporal único por llamada (`.<nombre>.<pid>.<contador>.<aleatorio>.tmp`) creado con `create_new`, de modo que dos escritores nunca comparten el temporal. Si la escritura o el renombrado fallan, el temporal se borra.
+
+**Riesgos y mitigaciones.**
+- (−) La sobrescritura borra el contenido anterior del destino. Mitigación: confirmación explícita que nombra el archivo; no hay copia de seguridad automática.
+- (+) El reemplazo es una sola llamada del sistema, sin ventana en la que el destino no exista ni se copie a medias.
+
+**Consecuencias.** Cambia el formato de error de `alreadyExists`: ahora lleva `detail` con la ruta relativa. Las pruebas están en `crates/ac-clipnotes/tests/library.rs` (`rename_without_flag_reports_the_existing_target`, `rename_overwrite_replaces_the_file_atomically`, `rename_overwrite_never_replaces_a_folder`) y en `crates/ac-core/src/fsx.rs` (`temp_names_are_unique_per_call`, `concurrent_writers_never_leave_partial_or_temp_files`).
+
+**Ampliación de la revisión (0.3.1).** Un destino de carpeta o un renombrado de carpeta sobre un archivo devuelve `cannotReplace` incluso con confirmación (`ClipError::CannotReplace`). En el Convertidor, `converter_start` también pide confirmación cuando un trabajo reemplazaría salidas existentes (`overwriteFiles`); el ajuste persistido de sobrescritura ya no basta por sí solo. Sin `overwrite`, las salidas se publican con `fsx::write_new` (enlace duro que falla si el destino existe). El clipnotes_rename del backend sigue confiando en `overwrite=true`: la UI solo lo envía desde la confirmación, y queda como endurecimiento pendiente.
+
+## ADR-018 — Atajo `Ctrl+Alt+C` para el Convertidor (versión 0.3.1)
+
+**Contexto.** El Convertidor solo se abría desde el menú de la bandeja, sin atajo, y era fácil no encontrarlo.
+
+**Decisión.** `Ctrl+Alt+C` abre la ventana del Convertidor por el mismo camino que la bandeja (`windows::show(WindowKind::Converter)`). Es configurable en *Configuración → Atajos* y se guarda en `settings.hotkeys.converter` (valor por defecto con `#[serde(default)]`, sin subir `SCHEMA_VERSION`). Un conflicto revierte el cambio, como con el resto de atajos.
+
+**Limitación.** No se pudo comprobar contra los atajos globales de otras aplicaciones instaladas ni contra la lista oficial de reservas de Windows. La prueba en vivo con el exe extraído del MSI 0.3.1 confirmó que la pulsación abre la ventana.

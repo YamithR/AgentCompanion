@@ -32,12 +32,13 @@
 
   type Tab = 'general' | 'hotkeys' | 'clipnotes' | 'translator' | 'converter' | 'about';
   const tabs: Tab[] = ['general', 'hotkeys', 'clipnotes', 'translator', 'converter', 'about'];
-  const actions: HotkeyAction[] = ['clipnotes', 'translateSelection', 'translator', 'screenOcr'];
+  const actions: HotkeyAction[] = ['clipnotes', 'translateSelection', 'translator', 'screenOcr', 'converter'];
   const DEFAULT_HOTKEYS: Record<HotkeyAction, string> = {
     clipnotes: 'Ctrl+Alt+N',
     translateSelection: 'Ctrl+Alt+T',
     translator: 'Ctrl+Alt+Shift+T',
     screenOcr: 'Ctrl+Alt+O',
+    converter: 'Ctrl+Alt+C',
   };
 
   const initialTab = location.hash.slice(1) as Tab;

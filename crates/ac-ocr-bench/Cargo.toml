@@ -1,0 +1,34 @@
+[package]
+name = "ocr-bench"
+description = "Banco de precisión (CER/WER) del OCR de AgentCompanion: PP-OCRv6 vía ac-worker y Windows.Media.Ocr sobre un manifiesto con transcripciones"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "ocr-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Render de texto para el corpus sintético (Apache-2.0). Misma versión que ya trae imageproc en apps/worker.
+ab_glyph = "0.2.32"
+# Solo PNG de salida del generador (MIT OR Apache-2.0).
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+# Normalización NFC de referencia e hipótesis antes de CER/WER (MIT OR Apache-2.0; ya está en Cargo.lock).
+unicode-normalization = "0.1.26"
+
+[target.'cfg(windows)'.dependencies]
+# Motor de respaldo de la app (mismo camino de composición sobre blanco que la app).
+ac-winocr.workspace = true
+# Decodificación de la imagen a RGBA con WinRT. MIT OR Apache-2.0; misma versión que el workspace.
+windows = { workspace = true, features = [
+    "Foundation",
+    "Graphics_Imaging",
+    "Storage",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }

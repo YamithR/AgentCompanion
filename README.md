@@ -1,5 +1,9 @@
 # AgentCompanion
 
+<p align="center">
+  <img src="apps/desktop/ui/public/brand/agentcompanion-banner.png" alt="AgentCompanion" width="900" />
+</p>
+
 Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo PowerToys), pensada para el trabajo diario de un **agente marítimo**. Une en una sola aplicación Rust tres herramientas que antes iban por separado y les añade OCR local y traducción offline.
 
 > **English summary.** AgentCompanion is a Windows tray suite written in Rust (Tauri 2 + Svelte) for a maritime shipping agent. It bundles four modules: a **ClipNotes** snippet launcher, a **document → Markdown converter** (native text today; fully local OCR with PaddleOCR PP-OCRv6 via ONNX Runtime and pdfium comes in 0.4.0), a **hybrid translator** (online Google by default with no keys, offline OPUS-MT/CTranslate2 as fallback) and a **screen-region OCR** extractor. It ships as a per-machine **MSI that works offline**, with a Spanish/English UI. Heavy native code (ONNX Runtime, pdfium, CTranslate2) runs in separate `ac-worker` processes so the tray app stays small and crash-isolated. Build: `cargo xtask fetch` → `cargo xtask build-worker --release` → `cd apps/desktop/ui && npm ci` → `npm run tauri build`. License: MIT; all dependencies are permissive (see `docs/model-licenses.md`).
@@ -10,7 +14,7 @@ Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo
 |---|---|---|
 | **ClipNotes** | Lanzador de snippets: carpeta de notas (`.txt`, `.md` y las extensiones que configure), búsqueda instantánea por nombre y contenido, clic = copiar al portapapeles, crear/editar/renombrar/eliminar (a la Papelera). | `Ctrl+Alt+N` |
 | **Traductor** | Español ↔ inglés. Online por defecto con Google (sin claves ni configuración), con caída automática al motor offline (OPUS-MT sobre CTranslate2). Traduce también el texto seleccionado en cualquier app. | `Ctrl+Alt+T` (selección), `Ctrl+Alt+Shift+T` (ventana) |
-| **Convertidor a Markdown** | PDF con capa de texto, DOCX, PPTX, XLSX/XLS/ODS, HTML, CSV, TXT, JSON, XML, EML y MSG → Markdown, en cola y sin red. OCR local (PDF escaneados e imágenes) en 0.4.0. | — |
+| **Convertidor a Markdown** | PDF con capa de texto, DOCX, PPTX, XLSX/XLS/ODS, HTML, CSV, TXT, JSON, XML, EML y MSG → Markdown, en cola y sin red. OCR local (PDF escaneados e imágenes) en 0.4.0. | `Ctrl+Alt+C` |
 | **Extractor de pantalla** | Selección de una región de pantalla → OCR → portapapeles (opción "traducir"). | `Ctrl+Alt+O` |
 
 Todo funciona **sin internet**; el Traductor usa Google en línea cuando hay conexión y el motor offline como respaldo (ver *Uso del Traductor*). La interfaz está en **español e inglés**.
@@ -24,7 +28,7 @@ Cada fase termina con un MSI instalable.
 | 1 | Fundación: workspace, `ac-core`, app Tauri con bandeja, single-instance, autoarranque, Configuración y Acerca de, i18n es/en, `xtask fetch` / `build-worker`, CI con MSI esqueleto. **Spike nativo:** worker con ort + oar-ocr + ct2rs + pdfium funcionando instalado desde el MSI en una VM limpia sin internet. | 0.1.0 | Hecha |
 | 2 | ClipNotes con paridad completa + correcciones, búsqueda y CRUD, migración de la config antigua; diagnóstico y logs (ORT silenciado). | 0.1.1 | Hecha (pendiente de prueba manual sobre la instalación) |
 | 3 | Traductor: motores online con cadena, timeout y *generation id*; motor offline en worker (CTranslate2); términos protegidos; historial; captura de selección. | 0.2.0 | Hecha (gates y pruebas en vivo; falta prueba manual de la matriz de apps y de la actualización 0.1.1 → 0.2.0) |
-| 4 | Convertidor con texto nativo (PDF con capa de texto, Office, HTML, correo…), normalizador, cola, límites de seguridad. | 0.3.0 | Hecha en código y verificada en la app debug; falta prueba manual del MSI 0.3.0 y el corpus dorado |
+| 4 | Convertidor con texto nativo (PDF con capa de texto, Office, HTML, correo…), normalizador, cola, límites de seguridad. | 0.3.0 / 0.3.1 | Hecha en código y verificada en la app debug; falta prueba manual del MSI y el corpus dorado. 0.3.1 añade el atajo `Ctrl+Alt+C`, el aviso de archivos de más de 70 MiB y la confirmación al sobrescribir |
 | 5 | OCR: PaddleEngine, páginas escaneadas/mixtas, imágenes embebidas, imágenes sueltas; benchmark de CER antes de congelar modelos. | 0.4.0 | Pendiente |
 | 6 | Extractor de pantalla (overlay por monitor) y firma de código. | 1.0 | Pendiente |
 | 7 | Layout/tablas en escaneados, EPUB, DOC/PPT antiguos, adjuntos MSG recursivos, aviso de actualizaciones. | 1.1 | Pendiente |
@@ -55,6 +59,7 @@ Reglas de datos:
 - **Nunca se borra de forma permanente**: eliminar envía el archivo o la carpeta a la Papelera de reciclaje.
 - La navegación y todas las operaciones están **confinadas a la carpeta raíz** (incluidos `..`, junctions y enlaces simbólicos que apunten fuera).
 - **Codificación:** se leen UTF-8 (con o sin BOM), UTF-16 LE/BE con BOM y, si el UTF-8 no es válido, Windows-1252. Al guardar se conserva la codificación y el salto de línea dominante (CRLF/LF) del archivo; si el texto no cabe en Windows-1252 se guarda como UTF-8 con BOM. Las notas nuevas se crean en UTF-8 con extensión `.txt` si el nombre no trae una extensión permitida.
+- **Renombrar sobre un nombre existente:** nunca reemplaza nada en silencio. La app nombra el archivo que se perdería y solo reemplaza tras confirmarlo. Las carpetas no se reemplazan.
 - Un archivo que no se puede decodificar sin pérdida se abre **solo lectura** (no se reescribe). Si la nota cambió en disco mientras se editaba, al guardar se avisa y se ofrece *Recargar* o *Sobrescribir*.
 - Los archivos ocultos/de sistema, los que empiezan por `.` o `~$` y las extensiones no permitidas no se listan. Las notas de más de 2 MiB no se abren.
 - El tamaño de la ventana se recuerda (se guarda una sola vez al ocultarla, no en cada redimensionado).
@@ -80,7 +85,10 @@ Abra **Convertidor a Markdown** desde el menú de la bandeja y arrastre archivos
 - **Formatos con texto nativo:** TXT, CSV, JSON, XML, HTML/HTM, DOCX, PPTX, XLSX, XLS, ODS, EML, MSG y PDF **con capa de texto**. Lo que no está en esta lista (por ejemplo, imágenes o `.exe`) se omite con el motivo «Formato no soportado».
 - **Sin OCR en 0.3.0.** Un PDF escaneado o una imagen no producen texto (el chip «Páginas sin texto» lo indica). El OCR local llegará en la versión 0.4.0; en *Configuración → Convertidor* aparece desactivado.
 - **Dónde se guarda:** junto al original, o en la carpeta que elija en *Configuración → Convertidor*. Los originales nunca se modifican.
+- **Atajo:** `Ctrl+Alt+C` abre la ventana (igual que el elemento del menú de la bandeja). El atajo se cambia en *Configuración → Atajos*.
 - **Nombres:** `notas.txt` → `notas.md`. Si ya existe, se usa `notas.txt.md` y después `notas.txt-2.md`. Con *Sobrescribir* activado se reemplaza el archivo existente; por defecto no se sustituye nada.
+- **Sobrescribir con confirmación:** si un trabajo reemplazaría archivos existentes, antes de empezar la app los lista y pide confirmación.
+- **Archivos grandes:** a partir de **70 MiB** (73 400 320 bytes) la app muestra antes de empezar la lista de archivos en riesgo, con su tamaño. Puede **continuar con todos**, **quitar** los de la lista (quedan como «Quitado de la cola») o **cancelar**. Los archivos ODS y XLS no tienen este aviso; el límite de 200 MiB sigue aplicando a todos los formatos.
 - **Carpetas:** al soltar una carpeta se convierten sus archivos de primer nivel. Las subcarpetas solo se recorren con *Incluir subcarpetas*. Los enlaces simbólicos y los junctions no se siguen.
 - **Errores por archivo:** cada fila fallida muestra el motivo (por ejemplo, documento dañado o protegido con contraseña, o «Supera un límite de seguridad»). *Reintentar* crea una fila nueva para ese archivo; la fila fallida queda visible.
 - **Cancelar** detiene la cola: los archivos pendientes quedan «Omitido · Cancelado» y pueden reintentarse.

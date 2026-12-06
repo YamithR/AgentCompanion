@@ -1,0 +1,26 @@
+[package]
+name = "ac-winocr"
+description = "OCR de respaldo con Windows.Media.Ocr (idiomas instalados, imagen RGBA a líneas con cuadro delimitador)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Tipos AsyncStatus / IAsyncOperation (misma versión que usa `windows` 0.62.2).
+windows-future = "0.3.2"
+windows = { workspace = true, features = [
+    "Foundation",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
+
+[dev-dependencies]
+# Decodificador PNG para cargar la imagen de prueba (MIT OR Apache-2.0); ya está en Cargo.lock.
+png = "0.18.1"

@@ -7,13 +7,16 @@ members = [
     "crates/ac-workerhost",
     "crates/ac-translate",
     "crates/ac-convert",
+    "crates/ac-ocr",
+    "crates/ac-winocr",
+    "crates/ac-ocr-bench",
     "apps/desktop/src-tauri",
     "apps/worker",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 authors = ["Yamith Romero"]
@@ -26,6 +29,8 @@ ac-selection = { path = "crates/ac-selection" }
 ac-workerhost = { path = "crates/ac-workerhost" }
 ac-translate = { path = "crates/ac-translate" }
 ac-convert = { path = "crates/ac-convert" }
+ac-ocr = { path = "crates/ac-ocr" }
+ac-winocr = { path = "crates/ac-winocr" }
 # ac-convert: ZIP (MIT), XML (MIT), CSV (MIT/Unlicense), HTML a Markdown htmd (Apache-2.0), hojas de cálculo calamine
 # (MIT), correo mail-parser (MIT OR Apache-2.0), contenedores OLE cfb (MIT).
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }

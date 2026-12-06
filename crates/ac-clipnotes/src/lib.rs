@@ -34,6 +34,9 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_LOCK_VIOLATION: i32 = 33;
+const ERROR_ALREADY_EXISTS: i32 = 183;
+/// `MOVEFILE_REPLACE_EXISTING`: el destino se reemplaza de forma atómica (mismo volumen).
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 
 /// Error de ClipNotes. Se serializa como `{"kind": "notFound"}` o
 /// `{"kind": "invalidName", "detail": "reserved"}` para que la UI lo traduzca con i18n.
@@ -44,8 +47,14 @@ pub enum ClipError {
     NotFound,
     #[error("la ruta queda fuera de la carpeta raíz")]
     OutsideRoot,
-    #[error("ya existe un elemento con ese nombre")]
-    AlreadyExists,
+    /// Ya existe un elemento con ese nombre. El detalle es la ruta relativa del elemento existente
+    /// (la UI la lista antes de pedir confirmación para sobrescribirla).
+    #[error("ya existe un elemento con ese nombre: {0}")]
+    AlreadyExists(String),
+    /// Nunca se reemplaza, ni tras confirmar: el destino es una carpeta, o el origen es una carpeta y el
+    /// destino un archivo. El detalle es la ruta relativa del destino (la UI no ofrece sobrescribir).
+    #[error("no se puede reemplazar el elemento existente: {0}")]
+    CannotReplace(String),
     /// Motivo (código estable): `empty`, `dotName`, `tooLong`, `trailingDotOrSpace`,
     /// `forbiddenChar`, `reserved`, `hidden`, `nul`, `alternateDataStream`, `root`.
     #[error("nombre no válido: {0}")]
@@ -72,7 +81,7 @@ impl From<io::Error> for ClipError {
         }
         match e.kind() {
             io::ErrorKind::NotFound => ClipError::NotFound,
-            io::ErrorKind::AlreadyExists => ClipError::AlreadyExists,
+            io::ErrorKind::AlreadyExists => ClipError::AlreadyExists(String::new()),
             _ => ClipError::Io(e.to_string()),
         }
     }
@@ -155,12 +164,11 @@ fn content_version(bytes: &[u8]) -> String {
     format!("{h:016x}-{}", bytes.len())
 }
 
-/// Renombra **sin** reemplazar un destino existente (`MoveFileExW` sin
-/// `MOVEFILE_REPLACE_EXISTING`): la comprobación de existencia la hace el sistema de forma
-/// atómica. Un cambio solo de mayúsculas sobre el mismo archivo se permite; si el destino es
-/// otro archivo (carpetas sensibles a mayúsculas, pares como `k`/`K` KELVIN SIGN) falla con
-/// `ERROR_ALREADY_EXISTS`.
-fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+/// Mueve `src` a `dst` con `MoveFileExW`. Sin `replace` nunca reemplaza un destino existente: la
+/// comprobación de existencia la hace el sistema de forma atómica y falla con `ERROR_ALREADY_EXISTS`.
+/// Con `replace` reemplaza el destino en una sola operación (no hay ventana sin archivo ni copia
+/// parcial). Un cambio solo de mayúsculas sobre el mismo archivo se permite en ambos modos.
+fn move_file(src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -168,9 +176,10 @@ fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     }
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
     let (s, d) = (wide(src), wide(dst));
+    let flags = if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
     // SAFETY: ambos punteros apuntan a cadenas UTF-16 terminadas en NUL que viven hasta el final
-    // de la llamada; flags = 0 (no reemplazar, no copiar entre volúmenes).
-    let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0) };
+    // de la llamada; flags solo activa el reemplazo explícito (sin copia entre volúmenes).
+    let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), flags) };
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -216,6 +225,15 @@ fn validate_new_name(name: &str) -> Result<(), ClipError> {
         return Err(ClipError::InvalidName("hidden".to_owned()));
     }
     Ok(())
+}
+
+/// `AlreadyExists` con la ruta del elemento existente; cualquier otro error E/S se convierte normal.
+fn exists_or(e: io::Error, target: impl FnOnce() -> String) -> ClipError {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        ClipError::AlreadyExists(target())
+    } else {
+        ClipError::from(e)
+    }
 }
 
 fn anyhow_to_clip(e: anyhow::Error) -> ClipError {
@@ -492,7 +510,11 @@ impl Library {
         validate_new_name(&final_name)?;
         let p = dir.join(&final_name);
         {
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&p)?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+                .map_err(|e| exists_or(e, || path::child_rel(&dir_rel, &final_name)))?;
             f.write_all(content.as_bytes())?;
             f.sync_all()?;
         }
@@ -511,7 +533,7 @@ impl Library {
         validate_new_name(name)?;
         let (dir, dir_rel) = self.resolve_dir(dir_rel)?;
         let p = dir.join(name);
-        fs::create_dir(&p)?;
+        fs::create_dir(&p).map_err(|e| exists_or(e, || path::child_rel(&dir_rel, name)))?;
         let meta = fs::metadata(&p)?;
         Ok(self.make_entry(
             path::child_rel(&dir_rel, name),
@@ -556,13 +578,26 @@ impl Library {
         Ok(self.make_entry(parts.join("/"), name, EntryKind::Note, &meta))
     }
 
-    /// Renombra dentro de la misma carpeta. Nunca reemplaza otro elemento existente.
+    /// Renombra dentro de la misma carpeta. Nunca reemplaza otro elemento existente: si el destino
+    /// existe devuelve [`ClipError::AlreadyExists`] con su ruta. Para reemplazarlo (tras confirmación
+    /// del usuario) usar [`Library::rename_overwrite`].
     ///
     /// Con `strip_extensions` el usuario edita el nombre **sin** extensión, así que una nota
     /// conserva su extensión anterior salvo que `new_name` ya termine en una extensión de nota
     /// permitida (o, con la lista vacía, en la misma extensión). Así «Reunión v1.2» sigue siendo
     /// «Reunión v1.2.txt».
     pub fn rename(&self, rel: &str, new_name: &str) -> Result<Entry, ClipError> {
+        self.rename_with(rel, new_name, false)
+    }
+
+    /// Como [`Library::rename`], pero reemplaza un **archivo** existente en el destino de forma
+    /// atómica. Solo debe llamarse tras confirmar con el usuario (la UI lista el destino antes).
+    /// Nunca reemplaza una carpeta: en ese caso devuelve [`ClipError::CannotReplace`].
+    pub fn rename_overwrite(&self, rel: &str, new_name: &str) -> Result<Entry, ClipError> {
+        self.rename_with(rel, new_name, true)
+    }
+
+    fn rename_with(&self, rel: &str, new_name: &str, overwrite: bool) -> Result<Entry, ClipError> {
         let new_name = new_name.trim();
         validate_new_name(new_name)?;
         let (src, parent_rel, old_name, meta) = self.resolve_entry(rel)?;
@@ -575,12 +610,24 @@ impl Library {
         };
         validate_new_name(&final_name)?;
         let dst = src.with_file_name(&final_name);
+        let target_rel = path::child_rel(&parent_rel, &final_name);
         if final_name != old_name {
-            rename_no_replace(&src, &dst)?;
+            // Carpetas: nunca se reemplazan, ni con confirmación; tampoco una carpeta sobre un archivo.
+            // Un cambio solo de mayúsculas sobre la misma entrada no cuenta como destino ocupado.
+            if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+                let same_entry = fs::canonicalize(&src).ok() == fs::canonicalize(&dst).ok();
+                if !same_entry && (is_dir || dst_meta.is_dir()) {
+                    return Err(ClipError::CannotReplace(target_rel));
+                }
+            }
+            move_file(&src, &dst, overwrite).map_err(|e| match e.raw_os_error() {
+                Some(ERROR_ALREADY_EXISTS) => ClipError::AlreadyExists(target_rel.clone()),
+                _ => ClipError::from(e),
+            })?;
         }
         let meta = fs::metadata(&dst).unwrap_or(meta);
         let kind = if is_dir { EntryKind::Folder } else { EntryKind::Note };
-        Ok(self.make_entry(path::child_rel(&parent_rel, &final_name), final_name, kind, &meta))
+        Ok(self.make_entry(target_rel, final_name, kind, &meta))
     }
 
     /// Con «ocultar extensiones»: `true` si `new_name` ya trae una extensión que se respeta.

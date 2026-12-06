@@ -35,6 +35,16 @@
     | { type: 'newNote'; dir: string; value: string; error: string; busy: boolean; gen?: number }
     | { type: 'newFolder'; dir: string; value: string; error: string; busy: boolean; gen?: number }
     | { type: 'rename'; entry: Entry; value: string; error: string; busy: boolean; gen?: number }
+    /** Confirmación antes de reemplazar `target` (ruta relativa del archivo existente) con `newName`. */
+    | {
+        type: 'overwrite';
+        entry: Entry;
+        newName: string;
+        target: string;
+        error: string;
+        busy: boolean;
+        gen?: number;
+      }
     | { type: 'delete'; entry: Entry; error: string; busy: boolean; gen?: number };
 
   interface EditingState {
@@ -358,8 +368,9 @@
         if (searchMode) clearSearch();
         await loadListing(d.dir, created.rel);
         showToast(t('clipnotes.created'));
-      } else if (d.type === 'rename') {
-        const renamed = await clipnotes.rename(d.entry.rel, d.value.trim(), d.gen);
+      } else if (d.type === 'rename' || d.type === 'overwrite') {
+        const newName = d.type === 'overwrite' ? d.newName : d.value.trim();
+        const renamed = await clipnotes.rename(d.entry.rel, newName, d.gen, d.type === 'overwrite');
         dialog = null;
         previewCache.delete(d.entry.rel);
         await rerunSearchOrList(renamed.rel);
@@ -374,6 +385,19 @@
         showToast(t('clipnotes.deleted'));
       }
     } catch (e) {
+      // Destino ocupado al renombrar: antes de reemplazarlo se pide confirmación listando el archivo.
+      if (d.type === 'rename' && dialog === d && isClipError(e) && e.kind === 'alreadyExists' && e.detail) {
+        dialog = {
+          type: 'overwrite',
+          entry: d.entry,
+          newName: d.value.trim(),
+          target: e.detail,
+          error: '',
+          busy: false,
+          gen: d.gen,
+        };
+        return;
+      }
       if (dialog === d) {
         d.busy = false;
         d.error = clipErrorText(e);
@@ -923,6 +947,17 @@
       prompt
       bind:value={dialog.value}
       okLabel={t('clipnotes.dialog.renameOk')}
+      error={dialog.error}
+      busy={dialog.busy}
+      onsubmit={submitDialog}
+      oncancel={cancelDialog}
+    />
+  {:else if dialog.type === 'overwrite'}
+    <Dialog
+      title={t('clipnotes.overwrite.title')}
+      message={t('clipnotes.overwrite.message', { name: dialog.target })}
+      okLabel={t('clipnotes.overwrite.ok')}
+      danger
       error={dialog.error}
       busy={dialog.busy}
       onsubmit={submitDialog}

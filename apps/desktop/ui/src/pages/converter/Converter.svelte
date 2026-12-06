@@ -20,6 +20,7 @@
     type ConvertReport,
     type ConverterInfo,
     type OutputNaming,
+    type RiskFile,
   } from '../../lib/api';
   import { t, type MessageKey } from '../../lib/i18n.svelte';
 
@@ -33,6 +34,7 @@
     notAbsolute: 'converter.reason.notAbsolute',
     notFile: 'converter.reason.notFile',
     unreadable: 'converter.reason.unreadable',
+    removedByUser: 'converter.reason.removedByUser',
   };
   const STATES: Record<ConvertProgress['state'], MessageKey> = {
     queued: 'converter.state.queued',
@@ -52,6 +54,7 @@
     tooManyInputs: 'converter.start.tooManyInputs',
     jobNotFound: 'converter.start.jobNotFound',
     fileNotInJob: 'converter.start.fileNotInJob',
+    pendingNotFound: 'converter.start.pendingNotFound',
   };
 
   function startErrorText(e: unknown): string {
@@ -166,15 +169,110 @@
     return out;
   }
 
+  /** Aviso de archivos grandes pendiente: no se convierte nada hasta confirmar o cancelar. */
+  let risk = $state<{
+    pending: number;
+    token: string;
+    files: RiskFile[];
+    thresholdBytes: number;
+    overwriteFiles: string[];
+  } | null>(null);
+  /** Elemento que tenía el foco antes del aviso: se le devuelve al cerrarlo. */
+  let riskReturnFocus: HTMLElement | null = null;
+
+  function openRisk(next: NonNullable<typeof risk>) {
+    const active = document.activeElement;
+    riskReturnFocus = active instanceof HTMLElement ? active : null;
+    risk = next;
+  }
+
+  function closeRisk() {
+    risk = null;
+    const back = riskReturnFocus;
+    riskReturnFocus = null;
+    queueMicrotask(() => back?.focus());
+  }
+
   async function start(paths: string[]) {
     if (paths.length === 0) return;
     error = null;
     try {
-      await converter.start(paths, { recursive, overwrite, outputDir, naming });
+      const out = await converter.start(paths, { recursive, overwrite, outputDir, naming });
+      if (out.status === 'needsConfirmation') {
+        openRisk({
+          pending: out.pending,
+          token: out.token,
+          files: out.files,
+          thresholdBytes: out.thresholdBytes,
+          overwriteFiles: out.overwriteFiles,
+        });
+      }
     } catch (e) {
       error = startErrorText(e);
       console.error(e);
     }
+  }
+
+  /** Continúa el inicio pendiente. `remove` = rutas de riesgo que se quitan («Quitar»); vacío = todas. */
+  async function confirmRisk(remove: string[]) {
+    const r = risk;
+    if (!r) return;
+    closeRisk();
+    error = null;
+    try {
+      await converter.startConfirmed(r.pending, r.token, remove);
+    } catch (e) {
+      error = startErrorText(e);
+      console.error(e);
+    }
+  }
+
+  function removeRiskFiles() {
+    const r = risk;
+    void confirmRisk(r ? r.files.map((f) => f.path) : []);
+  }
+
+  async function dismissRisk() {
+    const r = risk;
+    if (!r) return;
+    closeRisk();
+    await converter.discardPending(r.pending, r.token).catch((e) => console.error(e));
+  }
+
+  /** Foco inicial del aviso: su acción principal (así Tab y Enter no llegan a la ventana de detrás). */
+  function focusOnMount(node: HTMLElement) {
+    queueMicrotask(() => node.focus());
+  }
+
+  /** Mantiene el Tab dentro del aviso mientras está abierto. */
+  function trapTab(e: KeyboardEvent) {
+    const dialog = document.querySelector<HTMLElement>('.risk');
+    if (!dialog) return;
+    const items = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex="0"]')];
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (!first || !last) return;
+    const active = document.activeElement;
+    const inside = active instanceof Node && dialog.contains(active);
+    if (e.shiftKey && (!inside || active === first)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (!inside || active === last)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  /** Tamaño en MiB para mostrar, redondeado hacia arriba a dos decimales: un archivo que supera el umbral
+   * nunca se ve como «70» (ni «70.00»). */
+  function mebibytes(bytes: number): string {
+    return (Math.ceil((bytes / (1024 * 1024)) * 100) / 100).toFixed(2).replace(/\.?0+$/, '');
+  }
+
+  /** Nombre del archivo y carpeta por separado: el nombre, lo más útil, no se pierde al recortar. */
+  function splitPath(path: string): { base: string; dir: string } {
+    const i = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
+    return i < 0 ? { base: path, dir: '' } : { base: path.slice(i + 1), dir: path.slice(0, i + 1) };
   }
 
   async function pickFiles() {
@@ -289,7 +387,14 @@
   });
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') void api.closeCurrentWindow();
+    if (risk && e.key === 'Tab') {
+      trapTab(e);
+      return;
+    }
+    if (e.key !== 'Escape') return;
+    // Con el aviso abierto, Esc cancela el aviso (no cierra la ventana ni convierte nada).
+    if (risk) void dismissRisk();
+    else void api.closeCurrentWindow();
   }
 </script>
 
@@ -410,9 +515,142 @@
       <button disabled={!lastOutput} onclick={openFolder}>{t('converter.openFolder')}</button>
     </footer>
   </main>
+
+  {#if risk}
+    <div class="backdrop" role="presentation">
+      <div class="risk" role="dialog" aria-modal="true" aria-labelledby="risk-title" tabindex="-1">
+        <h3 id="risk-title">
+          {risk.files.length > 0 ? t('converter.risk.title') : t('converter.overwrite.title')}
+        </h3>
+        {#if risk.files.length > 0}
+          <p class="risk-msg">
+            {t('converter.risk.message', { n: risk.files.length, mib: mebibytes(risk.thresholdBytes) })}
+          </p>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <div class="risk-scroll" role="region" aria-label={t('converter.risk.listLabel')} tabindex="0">
+            <ul class="risk-list">
+              {#each risk.files as f (f.path)}
+                {@const parts = splitPath(f.path)}
+                <li title={f.path}>
+                  <span class="risk-text">
+                    <span class="risk-name">{parts.base}</span>
+                    <span class="risk-dir faint small">{parts.dir}</span>
+                  </span>
+                  <span class="faint small risk-size">{mebibytes(f.size)} {t('converter.unit.mib')}</span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+        {#if risk.overwriteFiles.length > 0}
+          <p class="risk-msg">
+            {t('converter.overwrite.message', { n: risk.overwriteFiles.length })}
+          </p>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <div class="risk-scroll" role="region" aria-label={t('converter.overwrite.title')} tabindex="0">
+            <ul class="risk-list">
+              {#each risk.overwriteFiles as p (p)}
+                {@const parts = splitPath(p)}
+                <li title={p}>
+                  <span class="risk-text">
+                    <span class="risk-name">{parts.base}</span>
+                    <span class="risk-dir faint small">{parts.dir}</span>
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+        <div class="risk-actions">
+          <button use:focusOnMount onclick={dismissRisk}>{t('converter.risk.cancel')}</button>
+          {#if risk.files.length > 0}
+            <button onclick={removeRiskFiles}>{t('converter.risk.remove')}</button>
+          {/if}
+          <button class="primary" onclick={() => confirmRisk([])}>{t('converter.risk.continueAll')}</button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 50;
+  }
+  .risk {
+    width: 100%;
+    max-width: 440px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+    outline: none;
+  }
+  .risk h3 {
+    font-size: 14px;
+  }
+  .risk-msg {
+    margin: 0;
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+  .risk-scroll {
+    max-height: 180px;
+    overflow: auto;
+  }
+  .risk-scroll:focus-visible {
+    outline: 2px solid var(--border-strong);
+    outline-offset: 2px;
+  }
+  .risk-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .risk-list li {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+  .risk-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+  /* El nombre se muestra completo (envuelto); la carpeta debajo, también envuelta. Nunca se recorta. */
+  .risk-name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .risk-dir {
+    overflow-wrap: anywhere;
+  }
+  .risk-size {
+    white-space: nowrap;
+  }
+  .risk-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
   .page {
     height: 100vh;
     display: flex;

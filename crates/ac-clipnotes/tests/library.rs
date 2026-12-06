@@ -346,18 +346,21 @@ fn create_note_and_folder() {
 
     assert_eq!(l.create_note("", "readme.md", "").unwrap().name, "readme.md");
     assert_eq!(l.create_note("", "v1.2", "").unwrap().name, "v1.2.txt");
-    assert_eq!(
+    assert!(matches!(
         l.create_note("", "Nominación", "otra").err(),
-        Some(ClipError::AlreadyExists)
-    );
-    assert_eq!(
+        Some(ClipError::AlreadyExists(_))
+    ));
+    assert!(matches!(
         l.create_note("", "nominación.txt", "otra").err(),
-        Some(ClipError::AlreadyExists)
-    );
+        Some(ClipError::AlreadyExists(_))
+    ));
 
     let f = l.create_folder("", "Plantillas").unwrap();
     assert_eq!((f.rel.as_str(), f.kind), ("Plantillas", EntryKind::Folder));
-    assert_eq!(l.create_folder("", "plantillas").err(), Some(ClipError::AlreadyExists));
+    assert!(matches!(
+        l.create_folder("", "plantillas").err(),
+        Some(ClipError::AlreadyExists(_))
+    ));
     let n = l.create_note("Plantillas", "correo", "x").unwrap();
     assert_eq!(n.rel, "Plantillas/correo.txt");
     assert_eq!(l.create_note("no-existe", "x", "").err(), Some(ClipError::NotFound));
@@ -382,14 +385,14 @@ fn rename_keeps_extension_when_stripped() {
     // Con extensión explícita se respeta.
     assert_eq!(l.rename("sub/nueva.md", "nueva.txt").unwrap().name, "nueva.txt");
     // Conflicto.
-    assert_eq!(
+    assert!(matches!(
         l.rename("sub/nueva.txt", "otra.md").err(),
-        Some(ClipError::AlreadyExists)
-    );
-    assert_eq!(
+        Some(ClipError::AlreadyExists(_))
+    ));
+    assert!(matches!(
         l.rename("sub/nueva.txt", "Otra.MD").err(),
-        Some(ClipError::AlreadyExists)
-    );
+        Some(ClipError::AlreadyExists(_))
+    ));
     assert_eq!(fs::read_to_string(d.path().join("sub").join("otra.md")).unwrap(), "y");
     // Solo mayúsculas: se permite.
     assert_eq!(l.rename("sub/otra.md", "OTRA").unwrap().name, "OTRA.md");
@@ -734,7 +737,10 @@ fn rename_never_overwrites_a_distinct_file() {
         fs::write(p.join(b), "VICTIM").unwrap();
         let distinct = fs::read_dir(p).unwrap().count() == 2;
         if distinct {
-            assert_eq!(l.rename(a, b).err(), Some(ClipError::AlreadyExists), "{a} -> {b}");
+            assert!(
+                matches!(l.rename(a, b).err(), Some(ClipError::AlreadyExists(_))),
+                "{a} -> {b}"
+            );
             assert_eq!(fs::read_to_string(p.join(a)).unwrap(), "SOURCE");
             assert_eq!(fs::read_to_string(p.join(b)).unwrap(), "VICTIM");
         } else {
@@ -751,8 +757,11 @@ fn rename_never_overwrites_a_distinct_file() {
     // Y un destino existente distinto sigue siendo un conflicto (también para carpetas).
     fs::create_dir(p.join("A")).unwrap();
     fs::create_dir(p.join("B")).unwrap();
-    assert_eq!(l.rename("A", "b").err(), Some(ClipError::AlreadyExists));
+    assert!(matches!(l.rename("A", "b").err(), Some(ClipError::CannotReplace(_))));
     assert!(p.join("A").is_dir() && p.join("B").is_dir());
+    // Cambio solo de mayúsculas de una carpeta: es la misma entrada, no un destino ocupado.
+    assert_eq!(l.rename("A", "a").unwrap().name, "a");
+    assert!(p.join("a").is_dir());
 }
 
 /// Con «ocultar extensiones» el diálogo muestra el nombre sin extensión: si contiene un punto
@@ -857,4 +866,90 @@ fn lossy_note_is_never_rewritten() {
     fs::write(p.join("odd.txt"), [0xFF, 0xFE, b'a', 0, b'b']).unwrap();
     assert!(l.open_note("odd.txt").unwrap().lossy);
     assert_eq!(l.write("odd.txt", "a").err(), Some(ClipError::Lossy));
+}
+
+// ---------------------------------------------------------------------------
+// Renombrado con sobrescritura explícita (tras confirmación de la UI)
+
+#[test]
+fn rename_without_flag_reports_the_existing_target() {
+    let d = tempfile::tempdir().unwrap();
+    let l = lib(d.path());
+    fs::create_dir(d.path().join("sub")).unwrap();
+    fs::write(d.path().join("sub").join("destino.txt"), "viejo").unwrap();
+    fs::write(d.path().join("sub").join("origen.txt"), "nuevo").unwrap();
+    match l.rename("sub/origen.txt", "destino") {
+        Err(ClipError::AlreadyExists(target)) => assert_eq!(target, "sub/destino.txt"),
+        other => panic!("esperaba AlreadyExists, llegó {other:?}"),
+    }
+    // Sin el flag nada cambia.
+    assert_eq!(
+        fs::read_to_string(d.path().join("sub").join("destino.txt")).unwrap(),
+        "viejo"
+    );
+    assert_eq!(
+        fs::read_to_string(d.path().join("sub").join("origen.txt")).unwrap(),
+        "nuevo"
+    );
+}
+
+#[test]
+fn rename_overwrite_replaces_the_file_atomically() {
+    let d = tempfile::tempdir().unwrap();
+    let l = lib(d.path());
+    fs::write(d.path().join("destino.txt"), "viejo").unwrap();
+    fs::write(d.path().join("origen.txt"), "nuevo").unwrap();
+    let e = l.rename_overwrite("origen.txt", "destino").unwrap();
+    assert_eq!(e.rel, "destino.txt");
+    assert_eq!(fs::read_to_string(d.path().join("destino.txt")).unwrap(), "nuevo");
+    assert!(!d.path().join("origen.txt").exists());
+    assert_eq!(names(&l, ""), vec!["destino.txt"]);
+}
+
+#[test]
+fn rename_overwrite_never_replaces_a_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let l = lib(d.path());
+    // Con «ocultar extensiones» el nombre final es «carpeta.txt»: esa carpeta es el destino.
+    fs::create_dir(d.path().join("carpeta.txt")).unwrap();
+    fs::write(d.path().join("nota.txt"), "x").unwrap();
+    assert!(matches!(
+        l.rename_overwrite("nota.txt", "carpeta"),
+        Err(ClipError::CannotReplace(_))
+    ));
+    assert!(d.path().join("carpeta.txt").is_dir());
+    assert_eq!(fs::read_to_string(d.path().join("nota.txt")).unwrap(), "x");
+    // Sin confirmación tampoco: un destino carpeta nunca se ofrece para reemplazo.
+    assert!(matches!(
+        l.rename("nota.txt", "carpeta"),
+        Err(ClipError::CannotReplace(_))
+    ));
+}
+
+#[test]
+fn folder_cannot_replace_an_existing_file() {
+    let d = tempfile::tempdir().unwrap();
+    let l = lib(d.path());
+    fs::create_dir(d.path().join("origen")).unwrap();
+    fs::write(d.path().join("destino.txt"), "viejo").unwrap();
+    assert!(matches!(
+        l.rename("origen", "destino.txt"),
+        Err(ClipError::CannotReplace(_))
+    ));
+    assert!(matches!(
+        l.rename_overwrite("origen", "destino.txt"),
+        Err(ClipError::CannotReplace(_))
+    ));
+    assert!(d.path().join("origen").is_dir());
+    assert_eq!(fs::read_to_string(d.path().join("destino.txt")).unwrap(), "viejo");
+}
+
+#[test]
+fn rename_overwrite_without_conflict_behaves_like_rename() {
+    let d = tempfile::tempdir().unwrap();
+    let l = lib(d.path());
+    fs::write(d.path().join("a.txt"), "x").unwrap();
+    assert_eq!(l.rename_overwrite("a.txt", "b").unwrap().name, "b.txt");
+    assert_eq!(l.rename_overwrite("b.txt", "B").unwrap().name, "B.txt");
+    assert_eq!(names(&l, ""), vec!["B.txt"]);
 }

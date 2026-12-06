@@ -721,10 +721,20 @@ pub async fn clipnotes_rename(
     rel: String,
     new_name: String,
     lib_gen: Option<u64>,
+    overwrite: Option<bool>,
 ) -> Result<Entry, CmdError> {
-    blocking_gen(&state, lib_gen, move |lib| lib.rename(&rel, &new_name))
-        .await
-        .map(|(e, _)| e)
+    // Sin `overwrite` (o con `false`) un destino existente devuelve alreadyExists con su ruta. Con `true`
+    // solo se llega tras la confirmación de la UI, que lista el archivo que se reemplazará.
+    let overwrite = overwrite.unwrap_or(false);
+    blocking_gen(&state, lib_gen, move |lib| {
+        if overwrite {
+            lib.rename_overwrite(&rel, &new_name)
+        } else {
+            lib.rename(&rel, &new_name)
+        }
+    })
+    .await
+    .map(|(e, _)| e)
 }
 
 /// Envía a la Papelera. La UI pide confirmación antes.

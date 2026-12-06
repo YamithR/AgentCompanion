@@ -25,14 +25,17 @@ pub enum HotkeyAction {
     Translator,
     #[serde(rename = "screenOcr")]
     ScreenOcr,
+    #[serde(rename = "converter")]
+    Converter,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 4] = [
+    pub const ALL: [HotkeyAction; 5] = [
         HotkeyAction::ClipNotes,
         HotkeyAction::TranslateSelection,
         HotkeyAction::Translator,
         HotkeyAction::ScreenOcr,
+        HotkeyAction::Converter,
     ];
 
     pub fn get(self, h: &Hotkeys) -> &str {
@@ -41,6 +44,7 @@ impl HotkeyAction {
             HotkeyAction::TranslateSelection => &h.translate_selection,
             HotkeyAction::Translator => &h.translator,
             HotkeyAction::ScreenOcr => &h.screen_ocr,
+            HotkeyAction::Converter => &h.converter,
         }
     }
 
@@ -50,6 +54,7 @@ impl HotkeyAction {
             HotkeyAction::TranslateSelection => "translateSelection",
             HotkeyAction::Translator => "translator",
             HotkeyAction::ScreenOcr => "screenOcr",
+            HotkeyAction::Converter => "converter",
         }
     }
 }
@@ -580,6 +585,7 @@ mod tests {
         assert_eq!(n("ctrl+ctrl+alt+esc").unwrap().as_deref(), Some("Ctrl+Alt+Escape"));
         assert_eq!(n("alt+num7").unwrap().as_deref(), Some("Alt+Numpad7"));
         assert_eq!(n("ctrl+F24").unwrap().as_deref(), Some("Ctrl+F24"));
+        assert_eq!(n("control+alt+keyc").unwrap().as_deref(), Some("Ctrl+Alt+C"));
     }
 
     #[test]
@@ -689,7 +695,78 @@ mod tests {
             translate_selection: ts.into(),
             translator: t.into(),
             screen_ocr: o.into(),
+            converter: Hotkeys::default().converter,
         }
+    }
+
+    #[test]
+    fn converter_default_is_ctrl_alt_c_and_is_registered() {
+        assert_eq!(Hotkeys::default().converter, "Ctrl+Alt+C");
+        let mut reg = Mock::default();
+        let mut m = HotkeyManager::new();
+        m.register_initial(&mut reg, &Hotkeys::default());
+        assert!(reg.has("Ctrl+Alt+C"));
+        assert_eq!(
+            m.action_for(&parse("ctrl+alt+c").unwrap().unwrap().1),
+            Some(HotkeyAction::Converter)
+        );
+        assert_eq!(reg.active.len(), 5);
+    }
+
+    #[test]
+    fn converter_conflict_rolls_back_a_change_made_in_the_same_save() {
+        let mut reg = Mock::busy(&["Ctrl+Alt+K"]);
+        let mut m = HotkeyManager::new();
+        let old = Hotkeys::default();
+        m.register_initial(&mut reg, &old);
+        // ClipNotes pasa a M (ok) y el convertidor a K (ocupado por otra app) → todo se revierte.
+        let mut new = old.clone();
+        new.clipnotes = "Ctrl+Alt+M".into();
+        new.converter = "Ctrl+Alt+K".into();
+        let err = m.apply(&mut reg, &new, &old).unwrap_err();
+        assert_eq!(
+            err,
+            HotkeyError::Conflict {
+                action: HotkeyAction::Converter,
+                accelerator: "Ctrl+Alt+K".into(),
+                message: "en uso".into()
+            }
+        );
+        assert!(!reg.has("Ctrl+Alt+M"));
+        assert!(reg.has("Ctrl+Alt+N") && reg.has("Ctrl+Alt+C"));
+        assert_eq!(
+            m.action_for(&parse("Ctrl+Alt+C").unwrap().unwrap().1),
+            Some(HotkeyAction::Converter)
+        );
+    }
+
+    #[test]
+    fn busy_converter_shortcut_is_reported_at_startup_only() {
+        let mut reg = Mock::busy(&["Ctrl+Alt+C"]);
+        let mut m = HotkeyManager::new();
+        let fails = m.register_initial(&mut reg, &Hotkeys::default());
+        assert_eq!(fails.len(), 1);
+        assert_eq!(fails[0].action, HotkeyAction::Converter);
+        assert_eq!(fails[0].accelerator, "Ctrl+Alt+C");
+        assert!(reg.has("Ctrl+Alt+N"));
+    }
+
+    #[test]
+    fn converter_duplicate_of_another_action_is_rejected() {
+        let mut reg = Mock::default();
+        let mut m = HotkeyManager::new();
+        let old = Hotkeys::default();
+        m.register_initial(&mut reg, &old);
+        let mut new = old.clone();
+        new.converter = "ctrl+alt+n".into();
+        assert_eq!(
+            m.apply(&mut reg, &new, &old),
+            Err(HotkeyError::Duplicate {
+                action: HotkeyAction::Converter,
+                other: HotkeyAction::ClipNotes,
+                accelerator: "Ctrl+Alt+N".into(),
+            })
+        );
     }
 
     #[test]
@@ -834,6 +911,6 @@ mod tests {
         assert!(reg.active.is_empty());
         assert!(m.resume(&mut reg).is_empty());
         assert!(reg.has("Ctrl+Alt+M") && !reg.has("Ctrl+Alt+N"));
-        assert_eq!(reg.active.len(), 4);
+        assert_eq!(reg.active.len(), 5);
     }
 }

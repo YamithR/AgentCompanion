@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ac_convert::{ConvertError, ConvertOptions, FileReport, Limits, PdfTextSource, convert_file, output_name};
-use ac_core::fsx::write_atomic;
+use ac_core::fsx::{write_atomic, write_new};
 use ac_core::settings::{ConverterSettings, OutputNaming};
 use ac_workerhost::{WorkerError, WorkerHandle, WorkerStatus};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,12 @@ const MAX_SKIPPED_ROWS: usize = 2_000;
 const MAX_DIR_ENTRIES: usize = 100_000;
 /// Profundidad máxima al recorrer subcarpetas con `recursive`.
 const MAX_DIR_DEPTH: usize = 32;
+/// Tamaño a partir del cual un archivo entra en la lista de riesgo: antes de empezar, la UI pide
+/// confirmar («Continuar con todos») o quitar esos archivos. Única fuente de este umbral.
+pub const RISK_FILE_BYTES: u64 = 70 * 1024 * 1024;
+/// Inicios pendientes de confirmación que se guardan a la vez. Un aviso cerrado sin descartar (ventana
+/// cerrada, recarga) deja su entrada; al superar el tope se expulsa la más antigua.
+const MAX_PENDING_STARTS: usize = 16;
 /// Rutas aceptadas por petición.
 const MAX_PATHS_PER_START: usize = 10_000;
 const MAX_PATH_CHARS: usize = 4_096;
@@ -79,6 +85,13 @@ pub struct Plan {
     pub recursive: bool,
 }
 
+/// Inicio pendiente de confirmación: la expansión ya hecha y el token que exige `converter_start_confirmed`.
+struct PendingStart {
+    expansion: Expansion,
+    plan: Plan,
+    token: String,
+}
+
 /// Un trabajo recordado (para reintentar archivos con las mismas opciones).
 struct JobRecord {
     plan: Plan,
@@ -99,6 +112,8 @@ pub struct ConverterState {
     /// Rutas de salida reservadas en esta sesión (en minúsculas). Toda la sesión comparte un único
     /// cerrojo: dos trabajos no pueden elegir el mismo nombre ni pisarse entre la comprobación y la escritura.
     reserved: Arc<Mutex<HashSet<String>>>,
+    /// Inicios que esperan confirmación por archivos de riesgo (clave: id pendiente).
+    pending: Mutex<HashMap<u64, PendingStart>>,
 }
 
 impl ConverterState {
@@ -109,6 +124,7 @@ impl ConverterState {
             jobs: Mutex::new(HashMap::new()),
             outputs: Mutex::new(HashSet::new()),
             reserved: Arc::new(Mutex::new(HashSet::new())),
+            pending: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -226,6 +242,96 @@ fn supported(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .is_some_and(|ext| ac_convert::supported_extensions().contains(&ext.as_str()))
+}
+
+/// Archivo de la lista de riesgo (supera [`RISK_FILE_BYTES`]) que se muestra antes de convertir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskFile {
+    pub path: String,
+    pub size: u64,
+}
+
+/// `true` si el formato no entra en el aviso de tamaño: las hojas de cálculo ODS y XLS se convierten
+/// completas (sus hojas se vuelcan como tablas Markdown), así que no tienen lista de riesgo.
+pub fn exempt_from_size_warning(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| matches!(ext.as_str(), "ods" | "xls"))
+}
+
+/// Archivos de la cola por encima de `threshold` (sin contar los exentos). Puro, para probarlo.
+pub fn risk_files_over(entries: &[Entry], threshold: u64) -> Vec<RiskFile> {
+    entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::File(p) if !exempt_from_size_warning(p) => {
+                let size = std::fs::metadata(p).ok()?.len();
+                (size > threshold).then(|| RiskFile {
+                    path: p.display().to_string(),
+                    size,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Lista de riesgo con el umbral de producción ([`RISK_FILE_BYTES`]).
+pub fn risk_files(entries: &[Entry]) -> Vec<RiskFile> {
+    risk_files_over(entries, RISK_FILE_BYTES)
+}
+
+/// Respuesta de `converter_start`: arranca al instante o pide confirmación por archivos de riesgo.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum StartOutcome {
+    Started {
+        job: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    NeedsConfirmation {
+        /// Id del inicio pendiente (para `converter_start_confirmed` o `converter_discard_pending`).
+        pending: u64,
+        token: String,
+        files: Vec<RiskFile>,
+        threshold_bytes: u64,
+        /// Salidas existentes que este inicio reemplazaría (`overwrite` activo). Vacío si no hay ninguna.
+        overwrite_files: Vec<String>,
+    },
+}
+
+/// Salidas que ya existen y que un trabajo con `overwrite` reemplazaría (nombre preferido de cada
+/// archivo). Sin `overwrite` no hay ninguna: nunca se reemplaza nada. Puro salvo por la comprobación
+/// de existencia.
+pub fn overwrite_targets(entries: &[Entry], plan: &Plan) -> Vec<String> {
+    if !plan.overwrite {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::File(p) => {
+                let target = choose_output(plan, p, &HashSet::new())?;
+                target.symlink_metadata().is_ok().then(|| target.display().to_string())
+            }
+            Entry::Skipped(..) => None,
+        })
+        .collect()
+}
+
+/// Token de confirmación: semilla aleatoria de la std mezclada con la hora y el id pendiente.
+fn new_token(pending: u64) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(pending);
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    format!("{:016x}{:016x}", h.finish(), pending)
 }
 
 /// Avisos de un trabajo: lo que no entró en la cola. Se envían antes de convertir.
@@ -402,6 +508,10 @@ impl WorkerPdfSource {
         match reply {
             Ok(v) => parse_pages(&v),
             Err(WorkerError::Cancelled) => Err(ConvertError::Cancelled),
+            // Límites del worker por petición: el archivo falla con el mismo límite que ac-convert.
+            Err(e) if e.remote_code() == Some("limit_pages") => Err(ConvertError::Limit("pdfPages".into())),
+            Err(e) if e.remote_code() == Some("limit_lines") => Err(ConvertError::Limit("pdfLines".into())),
+            Err(e) if e.remote_code() == Some("limit_bytes") => Err(ConvertError::Limit("pdfBytes".into())),
             Err(e) if e.remote_code() == Some("bad_input") => Err(ConvertError::Corrupt(format!("pdf: {e}"))),
             Err(e) => Err(ConvertError::Io(format!("pdf-worker: {e}"))),
         }
@@ -476,6 +586,7 @@ fn write_error_code(e: &anyhow::Error) -> &'static str {
     e.chain()
         .find_map(|cause| cause.downcast_ref::<std::io::Error>())
         .map_or("writeFailed", |io| match io.kind() {
+            std::io::ErrorKind::AlreadyExists => "outputExists",
             std::io::ErrorKind::PermissionDenied => "accessDenied",
             std::io::ErrorKind::NotFound => "notFound",
             std::io::ErrorKind::StorageFull => "diskFull",
@@ -579,11 +690,14 @@ fn convert_one(ctx: &JobCtx, index: usize, path: &Path) -> Progress {
             reserved.remove(&reservation_key(&target));
         }
     };
-    if !ctx.plan.overwrite && target.symlink_metadata().is_ok() {
-        release();
-        return failed(job, index, path, ConvertError::Io("outputExists".into()));
-    }
-    if let Err(e) = write_atomic(&target, converted.markdown.as_bytes()) {
+    // Sin sobrescritura la publicación no reemplaza nunca: un archivo que aparezca entre la comprobación
+    // y la escritura (otro programa, una sincronización) produce «outputExists», no se pisa.
+    let written = if ctx.plan.overwrite {
+        write_atomic(&target, converted.markdown.as_bytes())
+    } else {
+        write_new(&target, converted.markdown.as_bytes())
+    };
+    if let Err(e) = written {
         release();
         return failed(job, index, path, ConvertError::Io(write_error_code(&e).into()));
     }
@@ -607,19 +721,26 @@ fn emit(app: &AppHandle, ev: &Progress) {
     let _ = app.emit(PROGRESS, ev);
 }
 
-/// Lanza un trabajo en segundo plano y devuelve su id.
-fn spawn_job(app: &AppHandle, state: &ConverterState, inputs: Vec<PathBuf>, plan: Plan) -> u64 {
+/// Lanza un trabajo en segundo plano y devuelve su id. La cola ya viene expandida. Los archivos se
+/// registran antes de emitir ninguna fila: así «Reintentar» solo llega con archivos ya conocidos.
+fn spawn_job(app: &AppHandle, state: &ConverterState, expansion: Expansion, plan: Plan) -> u64 {
     let job = state.next_job.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
     let token = CancellationToken::new();
-    let files = Arc::new(Mutex::new(HashSet::new()));
-    let recursive = plan.recursive;
+    let files: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+    let Expansion { entries, notices } = expansion;
+    if let Ok(mut set) = files.lock() {
+        set.extend(entries.iter().filter_map(|e| match e {
+            Entry::File(p) => Some(p.clone()),
+            Entry::Skipped(..) => None,
+        }));
+    }
     if let Ok(mut jobs) = state.jobs.lock() {
         jobs.insert(
             job,
             JobRecord {
                 plan: plan.clone(),
-                files: files.clone(),
+                files,
                 cancel: cancel.clone(),
                 token: token.clone(),
             },
@@ -635,14 +756,6 @@ fn spawn_job(app: &AppHandle, state: &ConverterState, inputs: Vec<PathBuf>, plan
         reserved: state.reserved.clone(),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let Expansion { entries, notices } = expand(&inputs, recursive);
-        // Antes de emitir ninguna fila: así «Reintentar» solo llega con archivos ya registrados.
-        if let Ok(mut set) = files.lock() {
-            set.extend(entries.iter().filter_map(|e| match e {
-                Entry::File(p) => Some(p.clone()),
-                Entry::Skipped(..) => None,
-            }));
-        }
         if !notices.is_empty() {
             let _ = ctx.app.emit(
                 JOB_NOTICE,
@@ -686,14 +799,17 @@ pub async fn converter_state(app: AppHandle, state: State<'_, ConverterState>) -
     })
 }
 
-/// Valida las rutas de entrada (formato) y arranca el trabajo. Devuelve su id.
+/// Valida las rutas de entrada y expande la cola. Si hay archivos de riesgo (más de
+/// [`RISK_FILE_BYTES`], salvo ODS y XLS) no arranca: devuelve `needsConfirmation` con la lista y un
+/// `pending` que hay que confirmar con `converter_start_confirmed` (o descartar). Con `overwrite` también se
+/// pide confirmación si hay salidas existentes que se reemplazarían (`overwriteFiles`).
 #[tauri::command]
 pub async fn converter_start(
     app: AppHandle,
     state: State<'_, ConverterState>,
     paths: Vec<String>,
     options: StartOptions,
-) -> Result<u64, String> {
+) -> Result<StartOutcome, String> {
     if paths.is_empty() {
         return Err("noInputs".into());
     }
@@ -713,7 +829,104 @@ pub async fn converter_start(
         // Una carpeta no escribible falla el trabajo entero aquí, no archivo por archivo.
         check_output_dir(dir)?;
     }
-    Ok(spawn_job(&app, &state, inputs, plan))
+    let recursive = plan.recursive;
+    let expansion = tauri::async_runtime::spawn_blocking(move || expand(&inputs, recursive))
+        .await
+        .map_err(|_| "state".to_string())?;
+    let files = risk_files(&expansion.entries);
+    let overwrite_files = overwrite_targets(&expansion.entries, &plan);
+    if files.is_empty() && overwrite_files.is_empty() {
+        return Ok(StartOutcome::Started {
+            job: spawn_job(&app, &state, expansion, plan),
+        });
+    }
+    let pending = state.next_job.fetch_add(1, Ordering::Relaxed);
+    let token = new_token(pending);
+    if let Ok(mut map) = state.pending.lock() {
+        // Un aviso cerrado sin descartar deja su entrada: se expulsa la más antigua antes de guardar otra.
+        evict_pending(&mut map);
+        map.insert(
+            pending,
+            PendingStart {
+                expansion,
+                plan,
+                token: token.clone(),
+            },
+        );
+    } else {
+        return Err("state".into());
+    }
+    Ok(StartOutcome::NeedsConfirmation {
+        pending,
+        token,
+        files,
+        threshold_bytes: RISK_FILE_BYTES,
+        overwrite_files,
+    })
+}
+
+/// Confirma un inicio pendiente. `remove` lista las rutas de riesgo que el usuario quita de la cola
+/// («Quitar»); con `remove` vacío se convierten todas («Continuar con todos»). Las quitadas quedan
+/// como «Omitido» en la cola. Devuelve el id del trabajo.
+#[tauri::command]
+pub fn converter_start_confirmed(
+    app: AppHandle,
+    state: State<'_, ConverterState>,
+    pending: u64,
+    token: String,
+    remove: Vec<String>,
+) -> Result<u64, String> {
+    let start = {
+        let mut map = state.pending.lock().map_err(|_| "state".to_string())?;
+        take_pending(&mut map, pending, &token)
+    }
+    .ok_or_else(|| "pendingNotFound".to_string())?;
+    let PendingStart { expansion, plan, .. } = start;
+    let expansion = apply_removals(expansion, &remove);
+    Ok(spawn_job(&app, &state, expansion, plan))
+}
+
+/// Deja sitio para un inicio pendiente nuevo: expulsa los más antiguos (menor id) hasta quedar por debajo
+/// de [`MAX_PENDING_STARTS`].
+fn evict_pending(map: &mut HashMap<u64, PendingStart>) {
+    while map.len() >= MAX_PENDING_STARTS {
+        let Some(&oldest) = map.keys().min() else { break };
+        map.remove(&oldest);
+    }
+}
+
+/// Saca un inicio pendiente si el token coincide. Un token erróneo no consume el pendiente.
+fn take_pending(map: &mut HashMap<u64, PendingStart>, pending: u64, token: &str) -> Option<PendingStart> {
+    if map.get(&pending).is_some_and(|p| p.token == token) {
+        map.remove(&pending)
+    } else {
+        None
+    }
+}
+
+/// Marca como «quitado de la cola» las entradas cuyas rutas figuran en `remove` (las de riesgo).
+fn apply_removals(mut expansion: Expansion, remove: &[String]) -> Expansion {
+    if remove.is_empty() {
+        return expansion;
+    }
+    let removed: HashSet<&str> = remove.iter().map(String::as_str).collect();
+    expansion.entries = expansion
+        .entries
+        .into_iter()
+        .map(|e| match e {
+            Entry::File(p) if removed.contains(p.display().to_string().as_str()) => Entry::Skipped(p, "removedByUser"),
+            other => other,
+        })
+        .collect();
+    expansion
+}
+
+/// Descarta un inicio pendiente sin convertir nada (el usuario cerró el aviso).
+#[tauri::command]
+pub fn converter_discard_pending(state: State<'_, ConverterState>, pending: u64, token: String) -> Result<(), String> {
+    let mut map = state.pending.lock().map_err(|_| "state".to_string())?;
+    let _ = take_pending(&mut map, pending, &token);
+    Ok(())
 }
 
 #[tauri::command]
@@ -736,16 +949,20 @@ pub fn converter_retry(
     file: String,
 ) -> Result<u64, String> {
     let path = PathBuf::from(&file);
-    let plan = {
+    let (plan, expansion) = {
         let jobs = state.jobs.lock().map_err(|_| "state".to_string())?;
         let rec = jobs.get(&job).ok_or_else(|| "jobNotFound".to_string())?;
         let known = rec.files.lock().map_err(|_| "state".to_string())?.contains(&path);
         if !known {
             return Err("fileNotInJob".into());
         }
-        rec.plan.clone()
+        let expansion = Expansion {
+            entries: vec![Entry::File(path)],
+            notices: Notices::default(),
+        };
+        (rec.plan.clone(), expansion)
     };
-    Ok(spawn_job(&app, &state, vec![path], plan))
+    Ok(spawn_job(&app, &state, expansion, plan))
 }
 
 /// Elegir archivos (diálogo nativo) con los formatos soportados. `None` si se cancela.
@@ -1029,6 +1246,159 @@ mod tests {
         let nested = dir.path().join("nueva").join("carpeta");
         assert!(check_output_dir(&nested).is_ok());
         assert!(nested.is_dir());
+    }
+
+    fn file_of(dir: &Path, name: &str, bytes: usize) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, vec![b'x'; bytes]).unwrap();
+        p
+    }
+
+    #[test]
+    fn risk_threshold_is_one_constant_of_70_mib() {
+        assert_eq!(RISK_FILE_BYTES, 70 * 1024 * 1024);
+    }
+
+    #[test]
+    fn risk_list_flags_only_files_over_the_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = file_of(dir.path(), "grande.pdf", 11);
+        let small = file_of(dir.path(), "pequeno.pdf", 10);
+        let entries = vec![
+            Entry::File(big.clone()),
+            Entry::File(small),
+            Entry::Skipped(dir.path().join("x.bin"), "unsupportedExtension"),
+        ];
+        // Umbral de prueba (10 bytes): la comparación es estricta, «mayor que».
+        let risk = risk_files_over(&entries, 10);
+        assert_eq!(risk.len(), 1);
+        assert_eq!(risk[0].path, big.display().to_string());
+        assert_eq!(risk[0].size, 11);
+        assert!(risk_files_over(&entries, 11).is_empty());
+        // Con el umbral de producción, un archivo de unos bytes no entra.
+        assert!(risk_files(&entries).is_empty());
+    }
+
+    #[test]
+    fn ods_and_xls_have_no_size_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries: Vec<Entry> = ["hoja.ods", "vieja.XLS", "otra.xlsx", "doc.pdf"]
+            .iter()
+            .map(|n| Entry::File(file_of(dir.path(), n, 20)))
+            .collect();
+        let risk = risk_files_over(&entries, 10);
+        let names: Vec<&str> = risk
+            .iter()
+            .map(|r| r.path.rsplit(['/', '\\']).next().unwrap())
+            .collect();
+        assert_eq!(names, vec!["otra.xlsx", "doc.pdf"]);
+        assert!(exempt_from_size_warning(Path::new("a.ods")));
+        assert!(exempt_from_size_warning(Path::new("a.XLS")));
+        assert!(!exempt_from_size_warning(Path::new("a.xlsx")));
+    }
+
+    #[test]
+    fn start_outcome_serializes_for_the_ui() {
+        let v = serde_json::to_value(StartOutcome::Started { job: 3 }).unwrap();
+        assert_eq!(v, json!({"status": "started", "job": 3}));
+        let v = serde_json::to_value(StartOutcome::NeedsConfirmation {
+            pending: 9,
+            token: "t".into(),
+            files: vec![RiskFile {
+                path: "C:/a.pdf".into(),
+                size: 80,
+            }],
+            threshold_bytes: RISK_FILE_BYTES,
+            overwrite_files: vec!["C:/a.md".into()],
+        })
+        .unwrap();
+        assert_eq!(v["status"], "needsConfirmation");
+        assert_eq!(v["pending"], 9);
+        assert_eq!(v["files"][0]["size"], 80);
+        assert_eq!(v["overwriteFiles"][0], "C:/a.md");
+        assert_eq!(v["thresholdBytes"], RISK_FILE_BYTES);
+    }
+
+    #[test]
+    fn confirmation_tokens_differ_per_start() {
+        assert_ne!(new_token(1), new_token(1));
+        assert_ne!(new_token(1), new_token(2));
+    }
+
+    fn pending_with(token: &str) -> PendingStart {
+        PendingStart {
+            expansion: Expansion::default(),
+            plan: Plan {
+                out_dir: None,
+                naming: OutputNaming::StemThenFullName,
+                overwrite: false,
+                recursive: false,
+            },
+            token: token.into(),
+        }
+    }
+
+    #[test]
+    fn pending_starts_are_bounded_and_the_oldest_is_evicted() {
+        let mut map = HashMap::new();
+        for id in 1..=(MAX_PENDING_STARTS as u64 * 3) {
+            evict_pending(&mut map);
+            map.insert(id, pending_with("t"));
+            assert!(map.len() <= MAX_PENDING_STARTS);
+        }
+        assert_eq!(map.len(), MAX_PENDING_STARTS);
+        let newest = MAX_PENDING_STARTS as u64 * 3;
+        assert!(map.contains_key(&newest));
+        assert!(!map.contains_key(&1));
+    }
+
+    #[test]
+    fn overwrite_targets_list_only_existing_outputs_when_overwrite_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), b"mio").unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"entrada").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"entrada").unwrap();
+        let entries = entries_of(&[dir.path().join("a.txt"), dir.path().join("b.txt")], false);
+        let mut plan = Plan {
+            out_dir: Some(dir.path().to_path_buf()),
+            naming: OutputNaming::StemThenFullName,
+            overwrite: false,
+            recursive: false,
+        };
+        // Sin overwrite nunca hay salidas a reemplazar.
+        assert!(overwrite_targets(&entries, &plan).is_empty());
+        plan.overwrite = true;
+        let listed = overwrite_targets(&entries, &plan);
+        assert_eq!(listed, vec![dir.path().join("a.md").display().to_string()]);
+    }
+
+    #[test]
+    fn pending_start_needs_its_token_and_is_consumed_once() {
+        let mut map = HashMap::new();
+        map.insert(4, pending_with("secreto"));
+        // Un token erróneo no consume el pendiente.
+        assert!(take_pending(&mut map, 4, "otro").is_none());
+        assert!(take_pending(&mut map, 5, "secreto").is_none());
+        assert!(take_pending(&mut map, 4, "secreto").is_some());
+        // Ya consumido: una segunda confirmación no arranca nada.
+        assert!(take_pending(&mut map, 4, "secreto").is_none());
+    }
+
+    #[test]
+    fn removed_risk_files_become_skipped_and_the_rest_stays() {
+        let a = PathBuf::from("C:/x/grande.pdf");
+        let b = PathBuf::from("C:/x/normal.docx");
+        let exp = Expansion {
+            entries: vec![Entry::File(a.clone()), Entry::File(b.clone())],
+            notices: Notices::default(),
+        };
+        let out = apply_removals(exp.clone(), &[a.display().to_string()]);
+        assert_eq!(
+            out.entries,
+            vec![Entry::Skipped(a, "removedByUser"), Entry::File(b.clone())]
+        );
+        // Sin quitadas la cola no cambia.
+        assert_eq!(apply_removals(exp.clone(), &[]).entries, exp.entries);
     }
 
     #[test]

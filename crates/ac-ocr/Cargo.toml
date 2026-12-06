@@ -1,0 +1,14 @@
+[package]
+name = "ac-ocr"
+description = "Lógica de OCR de AgentCompanion sin dependencias nativas: trait OcrEngine, clasificación por página, reglas de imágenes, orden de lectura, preprocesado y normalización de texto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -34,6 +34,8 @@ pub struct Hotkeys {
     pub translate_selection: String,
     pub translator: String,
     pub screen_ocr: String,
+    /// Abre el convertidor a Markdown. Ausente en archivos anteriores → `Ctrl+Alt+C` (por `serde(default)`).
+    pub converter: String,
 }
 
 impl Default for Hotkeys {
@@ -43,6 +45,7 @@ impl Default for Hotkeys {
             translate_selection: "Ctrl+Alt+T".into(),
             translator: "Ctrl+Alt+Shift+T".into(),
             screen_ocr: "Ctrl+Alt+O".into(),
+            converter: "Ctrl+Alt+C".into(),
         }
     }
 }
@@ -493,6 +496,27 @@ mod tests {
         assert_eq!(back["converter"]["naming"], "fullName");
         assert_eq!(back["converter"]["ocrEmbeddedImages"], false);
         assert_eq!(back["converter"]["outputDir"], serde_json::Value::Null);
+    }
+
+    /// Un archivo escrito antes del atajo del convertidor (sin `converter`) recibe `Ctrl+Alt+C`,
+    /// conserva los atajos que ya tenía y, al guardarlo, escribe el campo.
+    #[test]
+    fn converter_hotkey_defaults_when_missing_and_keeps_others() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(
+            &p,
+            r#"{"schemaVersion":2,"hotkeys":{"clipnotes":"Ctrl+Alt+M","translator":"Ctrl+Alt+Shift+T"}}"#,
+        )
+        .unwrap();
+        let (store, _) = SettingsStore::open(p.clone()).unwrap();
+        let h = store.get().hotkeys;
+        assert_eq!(h.converter, "Ctrl+Alt+C");
+        assert_eq!(h.clipnotes, "Ctrl+Alt+M");
+        assert_eq!(h.screen_ocr, "Ctrl+Alt+O");
+        store.save().unwrap();
+        let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(back["hotkeys"]["converter"], "Ctrl+Alt+C");
     }
 
     #[test]

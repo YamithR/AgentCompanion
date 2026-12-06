@@ -47,6 +47,7 @@
 </script>
 
 <div class="about">
+  <img class="banner" src="/brand/agentcompanion-banner.png" alt="" width="1200" height="400" />
   <div class="brand">
     <img src="/app-icon.png" alt="" width="64" height="64" />
     <div>
@@ -87,6 +88,12 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+  .banner {
+    width: 100%;
+    height: auto;
+    border-radius: 8px;
+    display: block;
   }
   .brand {
     display: flex;

@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "id": "smoke_es_01",
+      "image": "images/smoke_es_01.png",
+      "language": "es",
+      "reference": "gt/smoke_es_01.txt"
+    },
+    {
+      "id": "smoke_en_01",
+      "image": "images/smoke_en_01.png",
+      "language": "en",
+      "reference": "gt/smoke_en_01.txt"
+    }
+  ]
+}
