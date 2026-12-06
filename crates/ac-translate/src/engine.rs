@@ -16,6 +16,16 @@ pub struct SegmentBatch {
     pub src: Lang,
     pub tgt: Lang,
     pub segments: Vec<String>,
+    /// El usuario eligió origen `auto`: los motores que detectan el idioma (gtx) lo hacen ellos mismos
+    /// (`sl=auto`) en lugar de recibir el origen ya resuelto por la detección local.
+    pub auto_src: bool,
+}
+
+/// Resultado de un motor: una traducción por segmento y, si la respuesta la trae, el idioma detectado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translation {
+    pub texts: Vec<String>,
+    pub detected: Option<Lang>,
 }
 
 /// Motor de traducción. Debe devolver exactamente una traducción por segmento, en el mismo orden.
@@ -42,6 +52,16 @@ pub trait TranslateEngine: Send + Sync {
     }
 
     async fn translate(&self, req: &SegmentBatch, cancel: CancellationToken) -> Result<Vec<String>, TranslateError>;
+
+    /// Como [`Self::translate`], con el idioma detectado si el motor lo informa. Por defecto, sin detección.
+    async fn translate_detailed(
+        &self,
+        req: &SegmentBatch,
+        cancel: CancellationToken,
+    ) -> Result<Translation, TranslateError> {
+        let texts = self.translate(req, cancel).await?;
+        Ok(Translation { texts, detected: None })
+    }
 }
 
 type MockFn = dyn Fn(&SegmentBatch) -> Result<Vec<String>, TranslateError> + Send + Sync;

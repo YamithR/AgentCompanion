@@ -2,18 +2,18 @@
 
 Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo PowerToys), pensada para el trabajo diario de un **agente marítimo**. Une en una sola aplicación Rust tres herramientas que antes iban por separado y les añade OCR local y traducción offline.
 
-> **English summary.** AgentCompanion is a Windows tray suite written in Rust (Tauri 2 + Svelte) for a maritime shipping agent. It bundles four modules: a **ClipNotes** snippet launcher, a **document → Markdown converter** with fully local OCR (PaddleOCR PP-OCRv6 via ONNX Runtime, pdfium for PDF), a **hybrid translator** (offline OPUS-MT/CTranslate2 by default, DeepL/Azure optionally) and a **screen-region OCR** extractor. It ships as a per-machine **MSI that works offline**, with a Spanish/English UI. Heavy native code (ONNX Runtime, pdfium, CTranslate2) runs in separate `ac-worker` processes so the tray app stays small and crash-isolated. Build: `cargo xtask fetch` → `cargo xtask build-worker --release` → `cd apps/desktop/ui && npm ci` → `npm run tauri build`. License: MIT; all dependencies are permissive (see `docs/model-licenses.md`).
+> **English summary.** AgentCompanion is a Windows tray suite written in Rust (Tauri 2 + Svelte) for a maritime shipping agent. It bundles four modules: a **ClipNotes** snippet launcher, a **document → Markdown converter** (native text today; fully local OCR with PaddleOCR PP-OCRv6 via ONNX Runtime and pdfium comes in 0.4.0), a **hybrid translator** (online Google by default with no keys, offline OPUS-MT/CTranslate2 as fallback) and a **screen-region OCR** extractor. It ships as a per-machine **MSI that works offline**, with a Spanish/English UI. Heavy native code (ONNX Runtime, pdfium, CTranslate2) runs in separate `ac-worker` processes so the tray app stays small and crash-isolated. Build: `cargo xtask fetch` → `cargo xtask build-worker --release` → `cd apps/desktop/ui && npm ci` → `npm run tauri build`. License: MIT; all dependencies are permissive (see `docs/model-licenses.md`).
 
 ## Módulos
 
 | Módulo | Qué hace | Atajo por defecto |
 |---|---|---|
 | **ClipNotes** | Lanzador de snippets: carpeta de notas (`.txt`, `.md` y las extensiones que configure), búsqueda instantánea por nombre y contenido, clic = copiar al portapapeles, crear/editar/renombrar/eliminar (a la Papelera). | `Ctrl+Alt+N` |
-| **Traductor** | Español ↔ inglés. Offline por defecto (OPUS-MT sobre CTranslate2), online opcional (DeepL / Azure Translator) con caída automática al motor offline. Traduce también el texto seleccionado en cualquier app. | `Ctrl+Alt+T` (selección), `Ctrl+Alt+Shift+T` (ventana) |
-| **Convertidor a Markdown** | PDF, DOCX, PPTX, XLSX/ODS, HTML, CSV, TXT, JSON, XML, EML, MSG e imágenes → Markdown. OCR local **por página** y de imágenes embebidas. | — |
+| **Traductor** | Español ↔ inglés. Online por defecto con Google (sin claves ni configuración), con caída automática al motor offline (OPUS-MT sobre CTranslate2). Traduce también el texto seleccionado en cualquier app. | `Ctrl+Alt+T` (selección), `Ctrl+Alt+Shift+T` (ventana) |
+| **Convertidor a Markdown** | PDF con capa de texto, DOCX, PPTX, XLSX/XLS/ODS, HTML, CSV, TXT, JSON, XML, EML y MSG → Markdown, en cola y sin red. OCR local (PDF escaneados e imágenes) en 0.4.0. | — |
 | **Extractor de pantalla** | Selección de una región de pantalla → OCR → portapapeles (opción "traducir"). | `Ctrl+Alt+O` |
 
-Todo funciona **sin internet** salvo los motores de traducción online, que son opcionales. La interfaz está en **español e inglés**.
+Todo funciona **sin internet**; el Traductor usa Google en línea cuando hay conexión y el motor offline como respaldo (ver *Uso del Traductor*). La interfaz está en **español e inglés**.
 
 ## Estado y hoja de ruta
 
@@ -23,11 +23,11 @@ Cada fase termina con un MSI instalable.
 |---|---|---|---|
 | 1 | Fundación: workspace, `ac-core`, app Tauri con bandeja, single-instance, autoarranque, Configuración y Acerca de, i18n es/en, `xtask fetch` / `build-worker`, CI con MSI esqueleto. **Spike nativo:** worker con ort + oar-ocr + ct2rs + pdfium funcionando instalado desde el MSI en una VM limpia sin internet. | 0.1.0 | Hecha |
 | 2 | ClipNotes con paridad completa + correcciones, búsqueda y CRUD, migración de la config antigua; diagnóstico y logs (ORT silenciado). | 0.1.1 | Hecha (pendiente de prueba manual sobre la instalación) |
-| 3 | Traductor: motores online con cadena, timeout y *generation id*; Ct2Engine offline; términos protegidos; historial; captura de selección. | 0.2 | Pendiente |
-| 4 | Convertidor con texto nativo (PDF con capa de texto, Office, HTML, correo…), normalizador, cola, corpus dorado. | 0.3 | Pendiente |
-| 5 | OCR: PaddleEngine, páginas escaneadas/mixtas, imágenes embebidas, imágenes sueltas; benchmark de CER antes de congelar modelos. | 0.4 | Pendiente |
+| 3 | Traductor: motores online con cadena, timeout y *generation id*; motor offline en worker (CTranslate2); términos protegidos; historial; captura de selección. | 0.2.0 | Hecha (gates y pruebas en vivo; falta prueba manual de la matriz de apps y de la actualización 0.1.1 → 0.2.0) |
+| 4 | Convertidor con texto nativo (PDF con capa de texto, Office, HTML, correo…), normalizador, cola, límites de seguridad. | 0.3.0 | Hecha en código y verificada en la app debug; falta prueba manual del MSI 0.3.0 y el corpus dorado |
+| 5 | OCR: PaddleEngine, páginas escaneadas/mixtas, imágenes embebidas, imágenes sueltas; benchmark de CER antes de congelar modelos. | 0.4.0 | Pendiente |
 | 6 | Extractor de pantalla (overlay por monitor) y firma de código. | 1.0 | Pendiente |
-| 7 | Layout/tablas en escaneados, EPUB, DOC/PPT antiguos, adjuntos MSG recursivos, `gtx` opt-in, aviso de actualizaciones. | 1.1 | Pendiente |
+| 7 | Layout/tablas en escaneados, EPUB, DOC/PPT antiguos, adjuntos MSG recursivos, aviso de actualizaciones. | 1.1 | Pendiente |
 
 ## Uso de ClipNotes
 
@@ -59,11 +59,52 @@ Reglas de datos:
 - Los archivos ocultos/de sistema, los que empiezan por `.` o `~$` y las extensiones no permitidas no se listan. Las notas de más de 2 MiB no se abren.
 - El tamaño de la ventana se recuerda (se guarda una sola vez al ocultarla, no en cada redimensionado).
 
+## Uso del Traductor
+
+- **Motor en línea por defecto (Google):** la traducción usa el servicio de Google Translate (mismo endpoint que la versión original de NeoTraductor). **No necesita claves ni configuración.** El texto se envía a Google, así que **no es privado**; no lo use para datos que no pueda compartir con un tercero.
+- **Respaldo offline:** si Google no responde a tiempo (6 s en total), devuelve un error, limita las peticiones o responde algo inválido, la traducción cae al motor offline (OPUS-MT sobre CTranslate2, en el proceso `ac-worker`), que traduce en el equipo, y se muestra un aviso. Tras un límite de peticiones (429) o un bloqueo (403) el Traductor no vuelve a usar Google durante 60 s.
+- **Solo offline:** en *Configuración → Traductor*, el interruptor *Usar solo offline* impide cualquier envío a Google. Al actualizar desde 0.1.x la app muestra un aviso único para que lo revise.
+- **Sin claves:** la versión 0.3.0 no usa ni pide claves de DeepL o Azure. Las que guardaba una versión anterior se borran al arrancar del Administrador de credenciales de Windows.
+- **Servicio no oficial:** el endpoint de Google no es una API pública con contrato; puede cambiar, limitar o dejar de funcionar sin aviso. En ese caso el Traductor sigue funcionando offline.
+- **Términos protegidos:** siglas como IMO, B/L, UN/LOCODE, ETA/ETB/NOR/SOF y los términos que añada usted se sustituyen por marcadores `<n>` antes de enviar el texto al motor, y se restauran después. Si el motor pierde un marcador, se reinserta por posición y se avisa.
+- **Estructura:** saltos de línea, sangrías y viñetas se conservan; el texto se traduce por oraciones.
+- **Historial:** cada traducción se guarda localmente en `%LOCALAPPDATA%\AgentCompanion\history\` (tamaño configurable). Un elemento restaurado que se truncó al guardarlo aparece marcado como *recortado*.
+- **Traducir la selección** (`Ctrl+Alt+T`): captura el texto seleccionado de la app activa (UI Automation y, si no basta, el portapapeles, que se restaura después) y abre el Traductor junto al cursor. La captura se hace antes de mostrar ninguna ventana nuestra; una segunda pulsación en 600 ms se ignora.
+- **Ventana** (`Ctrl+Alt+Shift+T`): muestra u oculta el Traductor. El tamaño de la ventana se recuerda.
+- Si el motor offline no está disponible (modelos ausentes o worker desactivado tras fallos repetidos), la ventana lo indica y ofrece *Reiniciar motor offline*.
+
+## Uso del Convertidor
+
+Abra **Convertidor a Markdown** desde el menú de la bandeja y arrastre archivos o carpetas a la ventana (o use *Elegir archivos* / *Elegir carpeta*). Cada archivo genera un `.md` con el texto del documento; la cola muestra el estado de cada uno.
+
+- **Formatos con texto nativo:** TXT, CSV, JSON, XML, HTML/HTM, DOCX, PPTX, XLSX, XLS, ODS, EML, MSG y PDF **con capa de texto**. Lo que no está en esta lista (por ejemplo, imágenes o `.exe`) se omite con el motivo «Formato no soportado».
+- **Sin OCR en 0.3.0.** Un PDF escaneado o una imagen no producen texto (el chip «Páginas sin texto» lo indica). El OCR local llegará en la versión 0.4.0; en *Configuración → Convertidor* aparece desactivado.
+- **Dónde se guarda:** junto al original, o en la carpeta que elija en *Configuración → Convertidor*. Los originales nunca se modifican.
+- **Nombres:** `notas.txt` → `notas.md`. Si ya existe, se usa `notas.txt.md` y después `notas.txt-2.md`. Con *Sobrescribir* activado se reemplaza el archivo existente; por defecto no se sustituye nada.
+- **Carpetas:** al soltar una carpeta se convierten sus archivos de primer nivel. Las subcarpetas solo se recorren con *Incluir subcarpetas*. Los enlaces simbólicos y los junctions no se siguen.
+- **Errores por archivo:** cada fila fallida muestra el motivo (por ejemplo, documento dañado o protegido con contraseña, o «Supera un límite de seguridad»). *Reintentar* crea una fila nueva para ese archivo; la fila fallida queda visible.
+- **Cancelar** detiene la cola: los archivos pendientes quedan «Omitido · Cancelado» y pueden reintentarse.
+- **La ventana es persistente:** cerrarla o pulsar `Esc` la oculta y conserva la cola.
+
+Límites de seguridad (todo documento se trata como no confiable):
+
+| Concepto | Límite |
+|---|---|
+| Tamaño de cada archivo | 200 MiB |
+| Archivos por trabajo | 5 000 |
+| Entradas de un ZIP (DOCX, PPTX, XLSX, ODS) | 10 000 |
+| Bytes descomprimidos de un ZIP | 512 MiB |
+| XML o HTML anidado | 256 niveles |
+| Hojas de cálculo | 10 millones de celdas de área |
+
+Los DTD de XML (entidades externas) se rechazan y no hay acceso a red. Los documentos de Office se han probado con muestras generadas a mano; los documentos reales pueden tener estructuras que el convertidor aún no interpreta (se avisa en el informe del archivo cuando ocurre).
+
 ## Estructura del repositorio
 
 ```
 crates/ac-core/          rutas, settings, logging, i18n, importación de la config de ClipNotes
 crates/ac-clipnotes/     biblioteca de notas: listado, lectura/escritura con codificación, búsqueda, CRUD confinado
+crates/ac-convert/       convertidor sin red a Markdown: lectores por formato, modelo Doc, normalizador, límites
 apps/desktop/src-tauri/  app de bandeja (Tauri 2)  — paquete `agentcompanion`
 apps/desktop/ui/         frontend TypeScript + Vite + Svelte 5
 apps/worker/             ac-worker.exe: roles `ocr` y `mt`, CLI `selftest` y `convert`
@@ -154,7 +195,7 @@ ac-worker convert informe.pdf -o out\           # CLI de lotes / regresión
 | Logs (con rotación) | `%LOCALAPPDATA%\AgentCompanion\logs\` |
 | Historial de traducción | `%LOCALAPPDATA%\AgentCompanion\history\` |
 | Caché y temporales | `%LOCALAPPDATA%\AgentCompanion\cache\`, `...\tmp\` |
-| Claves de DeepL / Azure | Administrador de credenciales de Windows |
+| Claves antiguas de DeepL / Azure (versiones anteriores; se borran al arrancar) | Administrador de credenciales de Windows |
 | Programa, DLL y modelos | `C:\Program Files\AgentCompanion\` (solo lectura; la app nunca escribe aquí) |
 
 - Las notas de ClipNotes viven en la carpeta que elija el usuario; la app solo guarda su ruta en `settings.json`.

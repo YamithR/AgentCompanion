@@ -1,14 +1,12 @@
 //! Códigos de aviso de [`crate::TranslateOutcome::warnings`] y textos para la UI (es/en).
 //!
-//! Formato: `código[:detalle[:detalle]]`, p. ej. `onlineAuth:deepl`, `onlineFallback:azure:timeout`,
-//! `placeholderLost:2`. Los avisos nunca contienen texto del usuario.
+//! Formato: `código[:detalle[:detalle]]`, p. ej. `onlineFallback:gtx:timeout`, `placeholderLost:2`.
+//! Los avisos nunca contienen texto del usuario ni claves.
 
 use ac_core::settings::UiLanguage;
 
 use crate::error::TranslateError;
 
-/// La clave del motor online fue rechazada (`onlineAuth:<motor>`).
-pub const ONLINE_AUTH: &str = "onlineAuth";
 /// El motor online falló y se usó el offline (`onlineFallback:<motor>:<código de error>`).
 pub const ONLINE_FALLBACK: &str = "onlineFallback";
 /// El motor perdió N términos protegidos, reinsertados por posición (`placeholderLost:<N>`).
@@ -16,8 +14,7 @@ pub const PLACEHOLDER_LOST: &str = "placeholderLost";
 
 fn engine_name(id: &str) -> &str {
     match id {
-        "deepl" => "DeepL",
-        "azure" => "Azure Translator",
+        "gtx" => "Google",
         "offline" => "offline",
         other => other,
     }
@@ -31,19 +28,6 @@ pub fn describe(warning: &str, ui: UiLanguage) -> String {
     let b = parts.next().unwrap_or("");
     let es = ui == UiLanguage::Es;
     match code {
-        ONLINE_AUTH => {
-            if es {
-                format!(
-                    "La clave de {} fue rechazada; se usó el traductor sin conexión.",
-                    engine_name(a)
-                )
-            } else {
-                format!(
-                    "The {} key was rejected; the offline translator was used.",
-                    engine_name(a)
-                )
-            }
-        }
         ONLINE_FALLBACK => {
             let reason = error_code_text(b, ui);
             if es {
@@ -80,8 +64,8 @@ fn error_code_text(code: &str, ui: UiLanguage) -> &'static str {
         ("rateLimited", false) => "too many requests",
         ("quota", true) => "cuota agotada",
         ("quota", false) => "quota exceeded",
-        ("auth", true) => "clave rechazada",
-        ("auth", false) => "key rejected",
+        ("blocked", true) => "servicio bloqueado",
+        ("blocked", false) => "service blocked",
         ("badResponse", true) => "respuesta inválida",
         ("badResponse", false) => "invalid response",
         ("unavailable", true) => "servicio no disponible",
@@ -129,8 +113,8 @@ mod tests {
 
     #[test]
     fn describes_in_both_languages() {
-        assert!(describe("onlineAuth:deepl", UiLanguage::Es).contains("DeepL"));
-        assert!(describe("onlineAuth:deepl", UiLanguage::En).starts_with("The DeepL key"));
+        assert!(describe("onlineFallback:gtx:rateLimited", UiLanguage::Es).contains("Google"));
+        assert!(describe("onlineFallback:gtx:rateLimited", UiLanguage::En).contains("too many requests"));
         assert!(describe("onlineFallback:azure:timeout", UiLanguage::Es).contains("tiempo agotado"));
         assert!(describe("onlineFallback:azure:timeout", UiLanguage::En).contains("timed out"));
         assert!(describe("placeholderLost:2", UiLanguage::En).starts_with("2 protected"));

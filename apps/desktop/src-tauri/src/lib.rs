@@ -5,6 +5,7 @@
 
 pub mod clipnotes;
 pub mod commands;
+pub mod converter;
 pub mod hotkeys;
 pub mod offline;
 pub mod state;
@@ -87,6 +88,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     // Antes de precrear ventanas: la del traductor lee su tamaño de este estado.
     translator::init(&handle);
+    converter::init(&handle);
     tray::create(&handle)?;
     windows::precreate(&handle);
     commands::register_startup_hotkeys(&handle);
@@ -185,9 +187,6 @@ pub fn run() {
             clipnotes::clipnotes_open_in_explorer,
             clipnotes::clipnotes_set_modal,
             clipnotes::clipnotes_open_settings,
-            translator::translator_key_status,
-            translator::translator_set_key,
-            translator::translator_clear_key,
             translator::translator_next_generation,
             translator::translate,
             translator::translate_cancel,
@@ -197,6 +196,13 @@ pub fn run() {
             translator::translator_worker_status,
             translator::translator_worker_reset,
             translator::translator_take_selection,
+            converter::converter_state,
+            converter::converter_start,
+            converter::converter_cancel,
+            converter::converter_retry,
+            converter::converter_pick_files,
+            converter::converter_read_output,
+            converter::converter_open_output_dir,
         ])
         .setup(setup)
         .on_window_event(windows::on_window_event)
@@ -216,6 +222,7 @@ pub fn run() {
         RunEvent::Exit => {
             tracing::info!("AgentCompanion terminando");
             translator::shutdown(app);
+            converter::shutdown(app);
             if let Ok(mut g) = LOG_GUARD.lock() {
                 g.take();
             }

@@ -31,7 +31,8 @@ fn user_for(engine: EngineId) -> Result<&'static str, SecretError> {
     match engine {
         EngineId::Deepl => Ok("deepl"),
         EngineId::Azure => Ok("azure"),
-        EngineId::Offline => Err(SecretError::NoKeyForEngine),
+        // gtx no usa clave: nunca se guarda ni se lee una para él.
+        EngineId::Offline | EngineId::Gtx => Err(SecretError::NoKeyForEngine),
     }
 }
 

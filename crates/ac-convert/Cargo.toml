@@ -1,0 +1,25 @@
+[package]
+name = "ac-convert"
+description = "Convertidor de documentos con texto nativo a Markdown (DOCX, PPTX, XLSX, PDF con capa de texto, correo, HTML, CSV, JSON, XML, TXT)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ac-core.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "arbitrary_precision"] }
+encoding_rs.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+csv.workspace = true
+htmd.workspace = true
+calamine.workspace = true
+mail-parser.workspace = true
+cfb.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true

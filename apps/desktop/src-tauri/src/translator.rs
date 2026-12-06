@@ -1,16 +1,15 @@
 //! Traductor en la bandeja: cadena de motores, worker `mt`, historial, ventana y captura de la selección.
 //!
-//! - **Cadena** (`ac_translate::EngineChain`): motor online opcional (DeepL/Azure, clave del Administrador
-//!   de credenciales) → [`OfflineEngine`]. Se reconstruye al cambiar la configuración relevante o una clave;
-//!   la vieja se **retira** (`EngineChain::retire`): cancela lo que tenga en vuelo y rechaza toda petición
-//!   posterior, así ningún texto llega a un motor online que el usuario acaba de desactivar. Desactivar el
-//!   motor online instala la cadena solo-offline de forma síncrona (antes de que `save_settings` responda),
-//!   y `translator_set_key`/`translator_clear_key` esperan a la reconstrucción antes de devolver.
+//! - **Cadena** (`ac_translate::EngineChain`): Google (`gtx`, sin clave ni configuración, con presupuesto total
+//!   por petición, hasta 20 s por traducción) como motor primario → [`OfflineEngine`] como respaldo. Con «Usar solo offline» la cadena no tiene
+//!   primario. Al cambiar el motor o los términos protegidos se instala una cadena nueva y la vieja se
+//!   **retira** (`EngineChain::retire`): cancela lo que tenga en vuelo y rechaza toda petición posterior.
+//! - **Sin claves**: no hay claves de API en el flujo principal. El código de DeepL/Azure se conserva en
+//!   `ac_translate::online` (fuera de la cadena); las claves guardadas por versiones anteriores se borran al
+//!   arrancar ([`purge_legacy_keys`]).
 //! - **Generación**: la asigna el backend (`EngineChain::next_generation`) y se compone con la *época* de la
 //!   cadena (`época << 32 | generación`), así sigue siendo única y creciente aunque la cadena se reconstruya.
 //!   La UI solo muestra resultados cuya generación coincide con su última petición.
-//! - **Claves**: van **solo** al Administrador de credenciales (`ac_translate::secrets`), nunca a
-//!   `settings.json`, a los registros ni de vuelta a la UI: la UI solo sabe si hay clave guardada.
 //! - **Worker**: un `WorkerHandle` (rol `mt`) compartido; el modelo se precarga (`mt_load`) al mostrar la
 //!   ventana; su estado se emite a todas las ventanas ([`WORKER_STATUS`]); se apaga al salir. Si queda
 //!   deshabilitado (circuit breaker / exe ausente) solo se rearma por acción del usuario:
@@ -21,14 +20,13 @@
 //! - **Traducir la selección**: `ac_selection::capture_selection` en un hilo de bloqueo **antes** de mostrar
 //!   ninguna ventana propia; luego la ventana aparece junto a la ventana/caret de origen y traduce.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ac_core::settings::{OnlineEngine, TranslatorSettings, UiLanguage};
 use ac_selection::{CaptureOptions, Method, Rect, SelectionError};
-use ac_translate::online::{AzureEngine, DeepLEngine};
-use ac_translate::secrets::{self, SecretError};
+use ac_translate::online::{GTX_MAX_BUDGET, GTX_REQUEST_TIMEOUT, GtxEngine};
 use ac_translate::{
     EngineChain, EngineId, History, HistoryEntry, Lang, SegmentBatch, TermProtector, TranslateEngine, TranslateError,
     TranslateOutcome, TranslateRequest, warnings,
@@ -67,8 +65,6 @@ const PLACE_MARGIN: f64 = 8.0;
 /// Tras una captura, las pulsaciones del atajo se ignoran durante este tiempo (autorrepetición al
 /// mantener el atajo, dobles pulsaciones): si no, la segunda capturaría la propia ventana del traductor.
 const CAPTURE_COOLDOWN: Duration = Duration::from_millis(600);
-/// Aviso propio: hay motor online configurado pero sin clave (`onlineNoKey:<motor>`).
-const ONLINE_NO_KEY: &str = "onlineNoKey";
 
 // ---------------------------------------------------------------------------------------------
 // Generación compuesta
@@ -90,8 +86,6 @@ pub fn split_generation(composite: u64) -> (u64, u64) {
 struct ChainSlot {
     epoch: u64,
     chain: Arc<EngineChain>,
-    /// Motor online configurado que no se pudo usar por falta de clave (o clave/URL inválida).
-    missing_primary: Option<EngineId>,
 }
 
 /// Estado del traductor (gestionado por Tauri; se crea en `setup`).
@@ -99,7 +93,6 @@ pub struct TranslatorState {
     worker: WorkerHandle,
     offline: Arc<OfflineEngine>,
     slot: RwLock<ChainSlot>,
-    rebuild_seq: AtomicU64,
     history: Arc<History>,
     capturing: AtomicBool,
     capture_done_at: Mutex<Option<Instant>>,
@@ -111,16 +104,14 @@ pub struct TranslatorState {
 impl TranslatorState {
     pub fn new(worker: WorkerHandle, history: History, cfg: &TranslatorSettings) -> Self {
         let offline = Arc::new(OfflineEngine::new(worker.clone()));
-        let chain = EngineChain::new(offline.clone()).with_protector(TermProtector::new(&cfg.protected_terms));
+        let chain = build_chain(cfg, offline.clone());
         Self {
             worker,
             offline,
             slot: RwLock::new(ChainSlot {
                 epoch: 1,
                 chain: Arc::new(chain),
-                missing_primary: None,
             }),
-            rebuild_seq: AtomicU64::new(0),
             history: Arc::new(history),
             capturing: AtomicBool::new(false),
             capture_done_at: Mutex::new(None),
@@ -134,9 +125,9 @@ impl TranslatorState {
         &self.worker
     }
 
-    fn current(&self) -> (u64, Arc<EngineChain>, Option<EngineId>) {
+    fn current(&self) -> (u64, Arc<EngineChain>) {
         let s = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        (s.epoch, s.chain.clone(), s.missing_primary)
+        (s.epoch, s.chain.clone())
     }
 
     /// Último tamaño conocido de la ventana (puede no estar aún en disco).
@@ -146,16 +137,24 @@ impl TranslatorState {
 }
 
 /// Crea y registra el estado del traductor y el reenvío del estado del worker a la UI.
+/// Borra las claves de DeepL y Azure que dejaron versiones anteriores (ya no hay ninguna pantalla para verlas
+/// ni quitarlas). Idempotente y sin errores visibles: si el almacén falla, se registra y se sigue.
+pub fn purge_legacy_keys() {
+    for engine in [EngineId::Deepl, EngineId::Azure] {
+        if let Err(e) = ac_translate::secrets::delete_key(engine) {
+            tracing::debug!(%engine, error = %e, "no se pudo borrar una clave antigua");
+        }
+    }
+}
+
 pub fn init(app: &AppHandle) {
+    purge_legacy_keys();
     let cfg = app.state::<AppState>().store.get().translator;
     let spec = offline::worker_spec(crate::system::resource_dir(app));
     tracing::info!(exe = %spec.exe.display(), resources = %spec.resources_dir.display(), "worker mt configurado");
     let worker = WorkerHandle::new(spec);
     let history = History::new(&app.state::<AppState>().paths, cfg.history_size);
     app.manage(TranslatorState::new(worker.clone(), history, &cfg));
-    if cfg.online_engine != OnlineEngine::None {
-        rebuild_chain(app);
-    }
     let app = app.clone();
     let mut rx = worker.subscribe();
     tauri::async_runtime::spawn(async move {
@@ -195,125 +194,69 @@ pub fn shutdown(app: &AppHandle) {
 fn engine_for(online: OnlineEngine) -> Option<EngineId> {
     match online {
         OnlineEngine::None => None,
-        OnlineEngine::Deepl => Some(EngineId::Deepl),
-        OnlineEngine::Azure => Some(EngineId::Azure),
+        OnlineEngine::Gtx => Some(EngineId::Gtx),
     }
 }
 
-/// URL base de pruebas (solo debug): `AC_DEBUG_DEEPL_URL` / `AC_DEBUG_AZURE_URL`, p. ej. un servidor
-/// simulado en `http://127.0.0.1:<puerto>` (`ac_translate` solo acepta `http://` hacia loopback).
+/// URL de pruebas (solo debug): `AC_DEBUG_GTX_URL`, p. ej. un puerto local cerrado para comprobar la caída
+/// al traductor sin conexión. No existe en las compilaciones de release.
 #[cfg(debug_assertions)]
-fn debug_base_url(engine: EngineId) -> Option<String> {
-    let var = match engine {
-        EngineId::Deepl => "AC_DEBUG_DEEPL_URL",
-        EngineId::Azure => "AC_DEBUG_AZURE_URL",
-        EngineId::Offline => return None,
-    };
-    std::env::var(var).ok().filter(|v| !v.trim().is_empty())
+fn debug_endpoint() -> Option<String> {
+    std::env::var("AC_DEBUG_GTX_URL").ok().filter(|v| !v.trim().is_empty())
 }
 
-/// Construye el motor online con su clave.
-fn make_online(engine: EngineId, key: String, region: &str) -> Result<Arc<dyn TranslateEngine>, TranslateError> {
-    #[cfg(debug_assertions)]
-    if let Some(url) = debug_base_url(engine) {
-        tracing::warn!(%engine, %url, "motor online con URL de depuración");
-        return match engine {
-            EngineId::Deepl => Ok(Arc::new(DeepLEngine::with_base_url(key, url)?)),
-            EngineId::Azure => Ok(Arc::new(AzureEngine::with_base_url(key, region, url)?)),
-            EngineId::Offline => Err(TranslateError::Internal("el motor offline no usa clave".into())),
-        };
-    }
+/// Motor en línea por defecto (Google, `gtx`). No usa claves ni configuración.
+fn make_online(engine: EngineId) -> Result<Arc<dyn TranslateEngine>, TranslateError> {
     match engine {
-        EngineId::Deepl => Ok(Arc::new(DeepLEngine::new(key)?)),
-        EngineId::Azure => Ok(Arc::new(AzureEngine::new(key, region)?)),
-        EngineId::Offline => Err(TranslateError::Internal("el motor offline no usa clave".into())),
+        EngineId::Gtx => {
+            #[cfg(debug_assertions)]
+            if let Some(url) = debug_endpoint() {
+                tracing::warn!("motor gtx con URL de depuración");
+                return Ok(Arc::new(GtxEngine::with_endpoint(url, GTX_REQUEST_TIMEOUT)?));
+            }
+            Ok(Arc::new(GtxEngine::new()?))
+        }
+        EngineId::Offline | EngineId::Deepl | EngineId::Azure => Err(TranslateError::Internal(
+            "motor no soportado en la cadena principal".into(),
+        )),
     }
 }
 
-/// Construye la cadena (bloqueante: lee el Administrador de credenciales).
-fn build_chain(cfg: &TranslatorSettings, offline: Arc<OfflineEngine>) -> (EngineChain, Option<EngineId>) {
-    let mut missing = None;
-    let primary = engine_for(cfg.online_engine).and_then(|engine| match secrets::get_key(engine) {
-        None => {
-            missing = Some(engine);
+/// Construye la cadena para `cfg`: Google (si está activo) como primario, con presupuesto total de
+/// [`GTX_REQUEST_TIMEOUT`] por ronda de peticiones (tope [`GTX_MAX_BUDGET`]), y el traductor sin conexión
+/// como respaldo. Sin E/S.
+fn build_chain(cfg: &TranslatorSettings, offline: Arc<OfflineEngine>) -> EngineChain {
+    let primary = engine_for(cfg.online_engine).and_then(|engine| match make_online(engine) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            tracing::warn!(%engine, error = e.code(), "no se pudo crear el motor online; solo offline");
             None
         }
-        Some(key) => match make_online(engine, key, &cfg.azure_region) {
-            Ok(e) => Some(e),
-            Err(e) => {
-                tracing::warn!(%engine, error = e.code(), "no se pudo crear el motor online");
-                missing = Some(engine);
-                None
-            }
-        },
     });
-    let chain = EngineChain::new(offline)
+    EngineChain::new(offline)
         .with_primary(primary)
-        .with_protector(TermProtector::new(&cfg.protected_terms));
-    (chain, missing)
-}
-
-/// Cadena solo-offline (no lee el Administrador de credenciales: barata y síncrona).
-fn offline_only_chain(cfg: &TranslatorSettings, offline: Arc<OfflineEngine>) -> EngineChain {
-    EngineChain::new(offline).with_protector(TermProtector::new(&cfg.protected_terms))
+        .with_online_timeout(GTX_REQUEST_TIMEOUT)
+        .with_max_online_timeout(GTX_MAX_BUDGET)
+        .with_protector(TermProtector::new(&cfg.protected_terms))
 }
 
 impl TranslatorState {
     /// Instala `chain` (nueva época) y **retira** la anterior: lo que tuviera en vuelo se cancela y toda
     /// petición que aún la tenga en la mano recibe `Cancelled` sin llegar a ningún motor (la UI reintenta
     /// una vez y cae en la nueva).
-    fn install_chain(&self, chain: EngineChain, missing: Option<EngineId>) {
+    fn install_chain(&self, chain: EngineChain) {
         let old = {
             let mut s = self.slot.write().unwrap_or_else(|e| e.into_inner());
             s.epoch += 1;
-            s.missing_primary = missing;
             std::mem::replace(&mut s.chain, Arc::new(chain))
         };
         old.retire();
     }
-
-    /// Cancela cualquier reconstrucción en curso (no se instalará) e instala ya la cadena solo-offline.
-    fn install_offline_only(&self, cfg: &TranslatorSettings) {
-        self.rebuild_seq.fetch_add(1, Ordering::SeqCst);
-        self.install_chain(offline_only_chain(cfg, self.offline.clone()), None);
-        tracing::info!("cadena del traductor: solo offline");
-    }
 }
 
-/// Reconstruye la cadena con la configuración guardada y **espera** a instalarla. Si llegan varias
-/// reconstrucciones seguidas, solo se instala la última.
-pub async fn rebuild_chain_now(app: &AppHandle) {
-    let Some(state) = app.try_state::<TranslatorState>() else {
-        return;
-    };
-    let seq = state.rebuild_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let cfg = app.state::<AppState>().store.get().translator;
-    let offline = state.offline.clone();
-    let Ok((chain, missing)) = tauri::async_runtime::spawn_blocking(move || build_chain(&cfg, offline)).await else {
-        tracing::error!("no se pudo reconstruir la cadena del traductor");
-        return;
-    };
-    if state.rebuild_seq.load(Ordering::SeqCst) != seq {
-        return; // hay una reconstrucción más nueva en curso
-    }
-    let primary = chain.primary_id();
-    state.install_chain(chain, missing);
-    tracing::info!(primary = ?primary, missing = ?missing, "cadena del traductor reconstruida");
-}
-
-/// Como [`rebuild_chain_now`], en segundo plano (desde código síncrono).
-pub fn rebuild_chain(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move { rebuild_chain_now(&app).await });
-}
-
-/// `true` si el motor online cambió (desactivado o sustituido por otro): hasta tener la cadena nueva se
-/// traduce solo offline, nunca con el motor anterior.
-fn needs_interim_offline_chain(previous: &TranslatorSettings, saved: &TranslatorSettings) -> bool {
-    previous.online_engine != saved.online_engine
-}
-
-/// Aplica una configuración recién guardada (desde `save_settings`).
+/// Aplica una configuración recién guardada (desde `save_settings`). Si cambia el motor en línea o los
+/// términos protegidos, la cadena nueva se instala antes de responder: ninguna petición posterior llega
+/// al motor anterior.
 pub fn apply_settings(app: &AppHandle, previous: &TranslatorSettings, saved: &TranslatorSettings) {
     let Some(state) = app.try_state::<TranslatorState>() else {
         return;
@@ -330,18 +273,9 @@ pub fn apply_settings(app: &AppHandle, previous: &TranslatorSettings, saved: &Tr
             }
         });
     }
-    if previous.online_engine != saved.online_engine
-        || previous.azure_region != saved.azure_region
-        || previous.protected_terms != saved.protected_terms
-    {
-        if needs_interim_offline_chain(previous, saved) {
-            // Síncrono, antes de que `save_settings` responda: ninguna petición posterior llega al motor
-            // online anterior (desactivado o sustituido) mientras se lee la clave del nuevo.
-            state.install_offline_only(saved);
-        }
-        if saved.online_engine != OnlineEngine::None {
-            rebuild_chain(app);
-        }
+    if previous.online_engine != saved.online_engine || previous.protected_terms != saved.protected_terms {
+        state.install_chain(build_chain(saved, state.offline.clone()));
+        tracing::info!(online = ?saved.online_engine, "cadena del traductor reconstruida");
     }
 }
 
@@ -359,8 +293,8 @@ pub enum FailureKind {
     Timeout,
     RateLimited,
     Quota,
-    /// Clave inválida.
-    Auth,
+    /// El servicio en línea bloquea las peticiones (403): se usa el traductor sin conexión.
+    Blocked,
     /// Motor/modelo offline no disponible.
     OfflineUnavailable,
     /// Worker offline deshabilitado (demasiadas caídas o exe ausente): hace falta «Reiniciar motor».
@@ -370,8 +304,6 @@ pub enum FailureKind {
     /// Servicio online no disponible (5xx).
     ServiceUnavailable,
     BadResponse,
-    /// Motor online sin clave guardada («Probar»).
-    NoKey,
     TooLong,
     Internal,
 }
@@ -384,7 +316,9 @@ pub fn classify(e: &TranslateError, online: bool) -> FailureKind {
         TranslateError::Timeout => FailureKind::Timeout,
         TranslateError::RateLimited { .. } => FailureKind::RateLimited,
         TranslateError::Quota => FailureKind::Quota,
-        TranslateError::Auth => FailureKind::Auth,
+        // Ningún motor con clave forma parte de la cadena: un `Auth` no se muestra como «clave inválida».
+        TranslateError::Auth => FailureKind::Internal,
+        TranslateError::Blocked => FailureKind::Blocked,
         TranslateError::BadResponse(_) => FailureKind::BadResponse,
         TranslateError::Unavailable(_) if online => FailureKind::ServiceUnavailable,
         TranslateError::Unavailable(d) if d.starts_with(DISABLED_PREFIX) => FailureKind::WorkerDisabled,
@@ -455,19 +389,6 @@ pub struct TranslateResult {
 }
 
 fn describe_warning(code: &str, ui: UiLanguage) -> String {
-    let mut parts = code.split(':');
-    if parts.next() == Some(ONLINE_NO_KEY) {
-        let name = match parts.next() {
-            Some("deepl") => "DeepL",
-            Some("azure") => "Azure Translator",
-            Some(other) => other,
-            None => "",
-        };
-        return match ui {
-            UiLanguage::Es => format!("No hay una clave válida de {name}; se usó el traductor sin conexión."),
-            UiLanguage::En => format!("There is no valid {name} key; the offline translator was used."),
-        };
-    }
     warnings::describe(code, ui)
 }
 
@@ -478,7 +399,7 @@ fn valid_src(s: &str) -> bool {
 /// Reserva la siguiente generación (la UI la guarda como «última petición» antes de traducir).
 #[tauri::command]
 pub fn translator_next_generation(state: State<'_, TranslatorState>) -> u64 {
-    let (epoch, chain, _) = state.current();
+    let (epoch, chain) = state.current();
     compose_generation(epoch, chain.next_generation())
 }
 
@@ -493,7 +414,7 @@ pub async fn translate(
     tgt: String,
     generation: Option<u64>,
 ) -> Result<TranslateResult, TranslateFailure> {
-    let (epoch, chain, missing) = state.current();
+    let (epoch, chain) = state.current();
     let generation = generation.unwrap_or_else(|| compose_generation(epoch, chain.next_generation()));
     let (gen_epoch, chain_gen) = split_generation(generation);
     if gen_epoch != epoch {
@@ -524,9 +445,6 @@ pub async fn translate(
     match result {
         Ok(mut outcome) => {
             outcome.generation = generation;
-            if let Some(engine) = missing.filter(|_| outcome.engine == EngineId::Offline) {
-                outcome.warnings.insert(0, format!("{ONLINE_NO_KEY}:{engine}"));
-            }
             let ui = app.state::<AppState>().store.get().general.ui_language;
             let warning_texts = outcome.warnings.iter().map(|w| describe_warning(w, ui)).collect();
             tracing::info!(
@@ -593,36 +511,32 @@ pub struct EngineTest {
     pub sample: String,
 }
 
-/// Prueba un motor con una frase corta (es→en). Los online usan la clave guardada; `region` permite
-/// probar la región de Azure aún no guardada.
+/// Prueba un motor con una frase corta (es→en): `offline` o `gtx`.
 #[tauri::command]
 pub async fn translator_test_engine(
-    app: AppHandle,
     state: State<'_, TranslatorState>,
     engine: EngineId,
-    region: Option<String>,
 ) -> Result<EngineTest, TranslateFailure> {
-    let engine_obj: Arc<dyn TranslateEngine> = if engine == EngineId::Offline {
-        // «Probar motor offline» es una acción explícita del usuario: rearma un worker deshabilitado.
-        reset_worker_if_disabled(&state.worker);
-        state.offline.clone()
-    } else {
-        let key = tauri::async_runtime::spawn_blocking(move || secrets::try_get_key(engine))
-            .await
-            .map_err(|e| TranslateFailure::simple(0, FailureKind::Internal, Some(e.to_string())))?
-            .map_err(|e| TranslateFailure::simple(0, FailureKind::Internal, Some(e.to_string())))?;
-        let Some(key) = key else {
-            return Err(TranslateFailure::simple(0, FailureKind::NoKey, None));
-        };
-        let region = region
-            .map(|r| r.trim().to_string())
-            .unwrap_or_else(|| app.state::<AppState>().store.get().translator.azure_region);
-        make_online(engine, key, &region).map_err(|e| TranslateFailure::from_error(0, &e, true))?
+    let engine_obj: Arc<dyn TranslateEngine> = match engine {
+        EngineId::Offline => {
+            // «Probar motor offline» es una acción explícita del usuario: rearma un worker deshabilitado.
+            reset_worker_if_disabled(&state.worker);
+            state.offline.clone()
+        }
+        EngineId::Gtx => make_online(engine).map_err(|e| TranslateFailure::from_error(0, &e, true))?,
+        EngineId::Deepl | EngineId::Azure => {
+            return Err(TranslateFailure::simple(
+                0,
+                FailureKind::Internal,
+                Some("motor no soportado".into()),
+            ));
+        }
     };
     let batch = SegmentBatch {
         src: Lang::Es,
         tgt: Lang::En,
         segments: vec!["Buenos días, el buque llega mañana.".into()],
+        auto_src: false,
     };
     let timeout = if engine.is_online() {
         TEST_ONLINE_TIMEOUT
@@ -1053,79 +967,9 @@ fn position_near(app: &AppHandle, target: Rect) {
     let _ = w.set_position(PhysicalPosition::new(x, y));
 }
 
-// ---------------------------------------------------------------------------------------------
-// Claves de los motores online
-// ---------------------------------------------------------------------------------------------
-
-/// Qué motores online tienen clave guardada.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeyStatus {
-    pub deepl: bool,
-    pub azure: bool,
-}
-
-fn online(engine: EngineId) -> Result<EngineId, SecretError> {
-    match engine {
-        EngineId::Deepl | EngineId::Azure => Ok(engine),
-        EngineId::Offline => Err(SecretError::NoKeyForEngine),
-    }
-}
-
-/// Estado de las claves (sin revelarlas).
-#[tauri::command]
-pub async fn translator_key_status() -> KeyStatus {
-    tauri::async_runtime::spawn_blocking(|| KeyStatus {
-        deepl: secrets::has_key(EngineId::Deepl),
-        azure: secrets::has_key(EngineId::Azure),
-    })
-    .await
-    .unwrap_or(KeyStatus {
-        deepl: false,
-        azure: false,
-    })
-}
-
-/// Guarda (o reemplaza) la clave de `engine` (`deepl` | `azure`) y reconstruye la cadena.
-#[tauri::command]
-pub async fn translator_set_key(app: AppHandle, engine: EngineId, key: String) -> Result<KeyStatus, SecretError> {
-    let engine = online(engine)?;
-    tauri::async_runtime::spawn_blocking(move || secrets::set_key(engine, &key))
-        .await
-        .map_err(|e| SecretError::Store(e.to_string()))??;
-    tracing::info!(%engine, "clave del motor online guardada");
-    rebuild_chain_now(&app).await;
-    Ok(translator_key_status().await)
-}
-
-/// Borra la clave de `engine` (no es error si no había) y reconstruye la cadena.
-#[tauri::command]
-pub async fn translator_clear_key(app: AppHandle, engine: EngineId) -> Result<KeyStatus, SecretError> {
-    let engine = online(engine)?;
-    tauri::async_runtime::spawn_blocking(move || secrets::delete_key(engine))
-        .await
-        .map_err(|e| SecretError::Store(e.to_string()))??;
-    tracing::info!(%engine, "clave del motor online borrada");
-    // Se espera a la cadena nueva: al responder, ninguna petición puede usar ya la clave borrada.
-    rebuild_chain_now(&app).await;
-    Ok(translator_key_status().await)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn offline_has_no_key() {
-        assert_eq!(online(EngineId::Offline), Err(SecretError::NoKeyForEngine));
-        assert_eq!(online(EngineId::Deepl), Ok(EngineId::Deepl));
-        let j = serde_json::to_value(KeyStatus {
-            deepl: true,
-            azure: false,
-        })
-        .unwrap();
-        assert_eq!(j, serde_json::json!({"deepl": true, "azure": false}));
-    }
 
     #[test]
     fn composite_generation_is_monotonic_across_epochs() {
@@ -1148,7 +992,7 @@ mod tests {
             K::RateLimited
         );
         assert_eq!(classify(&TranslateError::Quota, true), K::Quota);
-        assert_eq!(classify(&TranslateError::Auth, true), K::Auth);
+        assert_eq!(classify(&TranslateError::Auth, true), K::Internal);
         assert_eq!(
             classify(&TranslateError::Unavailable("engine:mt_unavailable: x".into()), false),
             K::OfflineUnavailable
@@ -1189,30 +1033,25 @@ mod tests {
     }
 
     #[test]
-    fn changing_the_online_engine_switches_to_offline_immediately() {
+    fn online_engine_selects_the_primary() {
         let base = TranslatorSettings::default();
         let with = |e: OnlineEngine| TranslatorSettings {
             online_engine: e,
             ..base.clone()
         };
-        // Desactivar o cambiar de motor: cadena solo-offline síncrona hasta tener la nueva.
-        assert!(needs_interim_offline_chain(
-            &with(OnlineEngine::Deepl),
-            &with(OnlineEngine::None)
-        ));
-        assert!(needs_interim_offline_chain(
-            &with(OnlineEngine::Deepl),
-            &with(OnlineEngine::Azure)
-        ));
-        assert!(needs_interim_offline_chain(
-            &with(OnlineEngine::None),
-            &with(OnlineEngine::Deepl)
-        ));
-        // Mismo motor (p. ej. solo cambian los términos): se mantiene hasta la reconstrucción.
-        assert!(!needs_interim_offline_chain(
-            &with(OnlineEngine::Deepl),
-            &with(OnlineEngine::Deepl)
-        ));
+        let offline = || {
+            Arc::new(OfflineEngine::new(WorkerHandle::new(ac_workerhost::WorkerSpec::new(
+                std::env::temp_dir().join("no-existe-ac-worker.exe"),
+                ac_workerhost::Role::Mt,
+                std::env::temp_dir(),
+            ))))
+        };
+        assert_eq!(
+            build_chain(&with(OnlineEngine::Gtx), offline()).primary_id(),
+            Some(EngineId::Gtx)
+        );
+        assert_eq!(build_chain(&with(OnlineEngine::None), offline()).primary_id(), None);
+        assert_eq!(OnlineEngine::default(), OnlineEngine::Gtx);
     }
 
     /// Instalar una cadena nueva retira la anterior: una petición que ya la tenía en la mano (obtenida
@@ -1229,15 +1068,19 @@ mod tests {
         let history = History::open(dir.path(), 0);
         let cfg = TranslatorSettings::default();
         let state = TranslatorState::new(worker, history, &cfg);
-        let online = Arc::new(ac_translate::MockEngine::tagging(EngineId::Deepl));
-        state.install_chain(
-            EngineChain::new(state.offline.clone()).with_primary(Some(online.clone())),
-            None,
-        );
-        let (epoch, held, _) = state.current();
+        let online = Arc::new(ac_translate::MockEngine::tagging(EngineId::Gtx));
+        state.install_chain(EngineChain::new(state.offline.clone()).with_primary(Some(online.clone())));
+        let (epoch, held) = state.current();
         let g = held.next_generation();
-        state.install_offline_only(&cfg);
-        let (epoch2, now, _) = state.current();
+        let solo_offline = OnlineEngine::None;
+        state.install_chain(build_chain(
+            &TranslatorSettings {
+                online_engine: solo_offline,
+                ..cfg.clone()
+            },
+            state.offline.clone(),
+        ));
+        let (epoch2, now) = state.current();
         assert!(epoch2 > epoch);
         assert_eq!(now.primary_id(), None);
         let r = held
@@ -1254,8 +1097,7 @@ mod tests {
 
     #[test]
     fn warnings_are_described_in_both_languages() {
-        assert!(describe_warning("onlineNoKey:deepl", UiLanguage::Es).contains("DeepL"));
-        assert!(describe_warning("onlineNoKey:azure", UiLanguage::En).starts_with("There is no valid Azure"));
+        assert!(describe_warning("onlineFallback:gtx:timeout", UiLanguage::Es).contains("Google"));
         assert!(describe_warning("placeholderLost:1", UiLanguage::Es).contains("1 término"));
     }
 

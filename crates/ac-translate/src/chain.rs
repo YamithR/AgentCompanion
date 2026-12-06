@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{SegmentBatch, TranslateEngine};
+use crate::engine::{SegmentBatch, TranslateEngine, Translation};
 use crate::error::{EngineId, TranslateError};
 use crate::lang::{Lang, resolve};
 use crate::protect::{MaskMap, TermProtector, only_placeholders};
@@ -21,6 +21,9 @@ pub const DEFAULT_ONLINE_TIMEOUT: Duration = Duration::from_secs(4);
 pub const DEFAULT_MAX_ONLINE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Salvaguarda por defecto para el motor offline (el gestor de workers tiene su propio timeout).
 pub const DEFAULT_OFFLINE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Tras un 429 o un 403 del motor online, la cadena no vuelve a llamarlo durante este tiempo (cada
+/// traducción automática llamaría de nuevo y pagaría la espera antes de caer al offline).
+pub const PRIMARY_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Petición de traducción.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,8 @@ pub struct EngineChain {
     offline_timeout: Duration,
     protector: TermProtector,
     state: Mutex<InFlight>,
+    /// Hasta cuándo se omite el motor online tras un 429/403 (ver [`PRIMARY_COOLDOWN`]).
+    primary_cooldown_until: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for EngineChain {
@@ -105,7 +110,19 @@ impl EngineChain {
                 token: CancellationToken::new(),
                 retired: false,
             }),
+            primary_cooldown_until: Mutex::new(None),
         }
+    }
+
+    /// `true` mientras dura el enfriamiento del motor online tras un 429/403.
+    fn primary_cooling_down(&self) -> bool {
+        let until = self.primary_cooldown_until.lock().unwrap_or_else(|e| e.into_inner());
+        until.is_some_and(|t| Instant::now() < t)
+    }
+
+    fn start_primary_cooldown(&self) {
+        let mut until = self.primary_cooldown_until.lock().unwrap_or_else(|e| e.into_inner());
+        *until = Some(Instant::now() + PRIMARY_COOLDOWN);
     }
 
     /// Motor online opcional (`None` = solo offline).
@@ -204,8 +221,8 @@ impl EngineChain {
     /// Traduce `req`. Nunca hace panic: todo fallo se devuelve como [`TranslateError`].
     ///
     /// - Con motor online: se intenta con un timeout **total** (`online_timeout`); ante cualquier error
-    ///   (sin red, timeout, 429, cuota, 5xx, respuesta inválida, autenticación…) se cae al offline. Los
-    ///   errores de autenticación se señalan además con el aviso [`warnings::ONLINE_AUTH`].
+    ///   (sin red, timeout, 429, 403, 5xx, respuesta inválida…) se cae al offline. Tras un 429/403 el motor
+    ///   online se omite durante [`PRIMARY_COOLDOWN`].
     /// - Si llega una generación más nueva (o se llama a [`Self::cancel_in_flight`]), esta devuelve
     ///   [`TranslateError::Cancelled`] y su resultado no se entrega nunca.
     pub async fn translate(&self, req: TranslateRequest) -> Result<TranslateOutcome, TranslateError> {
@@ -233,6 +250,7 @@ impl EngineChain {
         let mut fell_back_from = None;
         let mut engine = self.primary.as_ref().map(|p| p.id()).unwrap_or(self.offline.id());
 
+        let mut engine_detected = None;
         let translated: Vec<String> = if to_send.is_empty() {
             Vec::new()
         } else {
@@ -240,20 +258,32 @@ impl EngineChain {
                 src: res.src,
                 tgt: res.tgt,
                 segments: to_send,
+                auto_src: req.src == "auto",
             };
             let mut online_result = None;
             if let Some(primary) = &self.primary {
-                let budget = self.online_budget(primary.request_count(&batch));
-                match self.run(primary.as_ref(), &batch, &token, budget).await {
-                    Ok(v) => online_result = Some(v),
-                    Err(TranslateError::Cancelled) if token.is_cancelled() => return Err(TranslateError::Cancelled),
-                    Err(e) => {
-                        tracing::warn!(engine = %primary.id(), error = e.code(), "motor online falló; se usa el offline");
-                        if e == TranslateError::Auth {
-                            warnings_out.push(format!("{}:{}", warnings::ONLINE_AUTH, primary.id()));
+                if self.primary_cooling_down() {
+                    // Tras un 429/403 reciente no se vuelve a llamar: se usa el offline directamente.
+                    warnings_out.push(format!("{}:{}:rateLimited", warnings::ONLINE_FALLBACK, primary.id()));
+                    fell_back_from = Some((primary.id(), TranslateError::RateLimited { retry_after_s: None }));
+                } else {
+                    let budget = self.online_budget(primary.request_count(&batch));
+                    match self.run_detailed(primary.as_ref(), &batch, &token, budget).await {
+                        Ok(v) => {
+                            engine_detected = v.detected;
+                            online_result = Some(v.texts);
                         }
-                        warnings_out.push(format!("{}:{}:{}", warnings::ONLINE_FALLBACK, primary.id(), e.code()));
-                        fell_back_from = Some((primary.id(), e));
+                        Err(TranslateError::Cancelled) if token.is_cancelled() => {
+                            return Err(TranslateError::Cancelled);
+                        }
+                        Err(e) => {
+                            tracing::warn!(engine = %primary.id(), error = e.code(), "motor online falló; se usa el offline");
+                            if matches!(e, TranslateError::RateLimited { .. } | TranslateError::Blocked) {
+                                self.start_primary_cooldown();
+                            }
+                            warnings_out.push(format!("{}:{}:{}", warnings::ONLINE_FALLBACK, primary.id(), e.code()));
+                            fell_back_from = Some((primary.id(), e));
+                        }
                     }
                 }
             }
@@ -294,7 +324,7 @@ impl EngineChain {
             text,
             src: res.src,
             tgt: res.tgt,
-            detected: res.detected,
+            detected: res.detected.or(engine_detected),
             engine,
             fell_back_from,
             warnings: warnings_out,
@@ -342,8 +372,19 @@ impl EngineChain {
         token: &CancellationToken,
         timeout: Duration,
     ) -> Result<Vec<String>, TranslateError> {
+        self.run_detailed(engine, batch, token, timeout).await.map(|t| t.texts)
+    }
+
+    /// Como [`Self::run`], conservando el idioma detectado por el motor.
+    async fn run_detailed(
+        &self,
+        engine: &dyn TranslateEngine,
+        batch: &SegmentBatch,
+        token: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Translation, TranslateError> {
         let child = token.child_token();
-        let fut = engine.translate(batch, child.clone());
+        let fut = engine.translate_detailed(batch, child.clone());
         let r = tokio::select! {
             biased;
             _ = token.cancelled() => Err(TranslateError::Cancelled),
@@ -357,10 +398,10 @@ impl EngineChain {
             child.cancel();
         }
         let v = r?;
-        if v.len() != batch.segments.len() {
+        if v.texts.len() != batch.segments.len() {
             return Err(TranslateError::BadResponse(format!(
                 "{} traducciones para {} segmentos",
-                v.len(),
+                v.texts.len(),
                 batch.segments.len()
             )));
         }
@@ -501,19 +542,39 @@ mod tests {
         assert_eq!(r.unwrap_err(), TranslateError::Cancelled);
     }
 
+    /// Tras un 429 el motor online no se vuelve a llamar durante el enfriamiento; el offline responde al
+    /// instante y la UI recibe el aviso. Un error ajeno (timeout) no enfría.
     #[tokio::test]
-    async fn auth_error_falls_back_with_warning() {
+    async fn rate_limit_cools_down_the_primary_engine() {
+        let limited = Arc::new(MockEngine::failing(
+            EngineId::Gtx,
+            TranslateError::RateLimited { retry_after_s: Some(5) },
+        ));
+        let chain = EngineChain::new(offline()).with_primary(Some(limited.clone()));
+        let first = chain.translate(req("Hola.", 1)).await.unwrap();
+        assert_eq!(first.engine, EngineId::Offline);
+        assert_eq!(limited.calls(), 1);
+        assert_eq!(first.warnings, vec!["onlineFallback:gtx:rateLimited".to_string()]);
+
+        let second = chain.translate(req("Hola.", 2)).await.unwrap();
+        assert_eq!(second.engine, EngineId::Offline);
+        assert_eq!(limited.calls(), 1, "durante el enfriamiento no se llama a Google");
+        assert_eq!(second.warnings, vec!["onlineFallback:gtx:rateLimited".to_string()]);
+        assert!(matches!(
+            second.fell_back_from,
+            Some((EngineId::Gtx, TranslateError::RateLimited { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_error_falls_back_without_key_warning() {
         let chain = EngineChain::new(offline()).with_primary(Some(Arc::new(MockEngine::failing(
             EngineId::Azure,
             TranslateError::Auth,
         ))));
         let out = chain.translate(req("Hola.", 1)).await.unwrap();
         assert_eq!(out.engine, EngineId::Offline);
-        assert!(
-            out.warnings.contains(&"onlineAuth:azure".to_string()),
-            "{:?}",
-            out.warnings
-        );
+        assert_eq!(out.warnings, vec!["onlineFallback:azure:auth".to_string()]);
         assert_eq!(out.fell_back_from, Some((EngineId::Azure, TranslateError::Auth)));
     }
 

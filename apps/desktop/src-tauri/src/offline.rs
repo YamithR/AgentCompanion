@@ -48,6 +48,13 @@ pub fn worker_spec(resource_dir: Option<PathBuf>) -> WorkerSpec {
     spec
 }
 
+/// Especificación del worker `ocr` (texto nativo de PDF con pdfium) para el convertidor. Mismo
+/// ejecutable y resolución que [`worker_spec`]; el proceso no arranca hasta la primera petición.
+pub fn ocr_worker_spec(resource_dir: Option<PathBuf>) -> WorkerSpec {
+    let (exe, resources) = resolve_worker(resource_dir);
+    WorkerSpec::new(exe, Role::Ocr, resources)
+}
+
 fn resolve_worker(resource_dir: Option<PathBuf>) -> (PathBuf, PathBuf) {
     #[cfg(debug_assertions)]
     if let Some(dev) = dev_worker() {

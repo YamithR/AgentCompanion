@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Versión actual del esquema de configuración.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// - 1 → 2: el motor en línea por defecto pasa a Google (`gtx`, sin clave). Ver [`migrate_1_to_2`].
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Idioma de la interfaz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -101,17 +103,20 @@ pub fn default_note_extensions() -> Vec<String> {
     .collect()
 }
 
-/// Motor de traducción online opcional.
+/// Motor de traducción en línea. Por defecto, Google (`gtx`): sin clave ni configuración. `none` es
+/// «Usar solo offline». Cualquier otro valor escrito a mano se lee como `gtx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OnlineEngine {
-    #[default]
+    /// Solo el traductor sin conexión.
     None,
-    Deepl,
-    Azure,
+    /// Google Translate (endpoint web, sin clave).
+    #[default]
+    #[serde(other)]
+    Gtx,
 }
 
-/// Opciones del traductor. Las claves de API NO se guardan aquí (van al Credential Manager).
+/// Opciones del traductor. No hay claves de API: el motor en línea por defecto no las necesita.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TranslatorSettings {
@@ -119,8 +124,6 @@ pub struct TranslatorSettings {
     pub source_lang: String,
     pub target_lang: String,
     pub online_engine: OnlineEngine,
-    /// Región de Azure Translator (p. ej. `westeurope`).
-    pub azure_region: String,
     /// Copiar automáticamente el resultado.
     pub auto_copy: bool,
     /// Traducir automáticamente tras una pausa al escribir.
@@ -131,6 +134,10 @@ pub struct TranslatorSettings {
     /// Tamaño lógico de la ventana del traductor (se guarda al ocultarla, solo si cambió).
     pub window_width: u32,
     pub window_height: u32,
+    /// La actualización cambió el motor en línea a Google sin preguntar: la UI lo avisa una vez y el usuario
+    /// cierra el aviso (pasa a `false`). Lo activa [`load`] al migrar un archivo anterior.
+    #[serde(default)]
+    pub online_notice_pending: bool,
 }
 
 impl Default for TranslatorSettings {
@@ -138,14 +145,14 @@ impl Default for TranslatorSettings {
         Self {
             source_lang: "auto".into(),
             target_lang: "en".into(),
-            online_engine: OnlineEngine::None,
-            azure_region: String::new(),
+            online_engine: OnlineEngine::Gtx,
             auto_copy: false,
             auto_translate: false,
             history_size: 50,
             protected_terms: Vec::new(),
             window_width: 560,
             window_height: 440,
+            online_notice_pending: false,
         }
     }
 }
@@ -177,8 +184,9 @@ impl Default for ConverterSettings {
     fn default() -> Self {
         Self {
             output_dir: None,
-            ocr_enabled: true,
-            ocr_embedded_images: true,
+            // OCR del convertidor aún no disponible (llega en 0.4.0): desactivado por defecto.
+            ocr_enabled: false,
+            ocr_embedded_images: false,
             recursive: false,
             overwrite: false,
             naming: OutputNaming::StemThenFullName,
@@ -248,6 +256,21 @@ pub struct LoadOutcome {
     pub migrated_from: Option<u32>,
 }
 
+/// 1 → 2: el motor en línea por defecto pasa a Google (`gtx`). Una sola vez, al cambiar la versión del
+/// archivo: todo archivo v1 pasa a `gtx`, también el que tenía `none` (antes el valor por defecto) o un
+/// motor de clave (DeepL/Azure, cuyas claves ya no se usan). Quien quiera solo offline lo elige después,
+/// con el interruptor «Usar solo offline».
+fn migrate_1_to_2(value: &mut serde_json::Value) {
+    if let Some(obj) = value.as_object_mut() {
+        let translator = obj
+            .entry("translator")
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if let Some(t) = translator.as_object_mut() {
+            t.insert("onlineEngine".into(), serde_json::Value::from("gtx"));
+        }
+    }
+}
+
 /// Aplica las migraciones necesarias sobre el JSON crudo. Cada paso eleva la versión en 1.
 fn migrate(mut value: serde_json::Value) -> (serde_json::Value, Option<u32>) {
     let from = value.get("schemaVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -260,6 +283,7 @@ fn migrate(mut value: serde_json::Value) -> (serde_json::Value, Option<u32>) {
         match v {
             // 0 → 1: archivo sin versión (no hay datos previos que transformar).
             0 => {}
+            1 => migrate_1_to_2(&mut value),
             _ => {}
         }
         v += 1;
@@ -305,10 +329,14 @@ pub fn load(path: &Path) -> Result<LoadOutcome> {
             &raw,
         );
     }
-    let settings: Settings = serde_json::from_value(value).unwrap_or_else(|e| {
+    let mut settings: Settings = serde_json::from_value(value).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "configuración con tipos inválidos; se usan valores por defecto");
         Settings::default()
     });
+    if migrated_from.is_some() {
+        // La migración 1→2 cambió el motor en línea: se avisa una vez, sin tocar la elección ya migrada.
+        settings.translator.online_notice_pending = true;
+    }
     Ok(LoadOutcome {
         settings,
         created: false,
@@ -430,6 +458,43 @@ mod tests {
 
     /// Archivos de la 0.1.x (sin `autoTranslate` ni el tamaño de la ventana del traductor): los campos
     /// nuevos toman su valor por defecto y el resto se conserva.
+    /// El convertidor (0.3) no existe en archivos anteriores: se usan sus valores por defecto. Un bloque
+    /// parcial completa lo que falta, sin OCR (no disponible) y con sobrescritura desactivada.
+    #[test]
+    fn converter_settings_default_when_missing_or_partial() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"schemaVersion":2,"clipnotes":{"windowWidth":360}}"#).unwrap();
+        let out = load(&p).unwrap();
+        assert_eq!(out.settings.converter, ConverterSettings::default());
+        assert!(!out.settings.converter.overwrite);
+        assert!(!out.settings.converter.ocr_enabled);
+
+        std::fs::write(
+            &p,
+            r#"{"schemaVersion":2,"converter":{"recursive":true,"naming":"fullName","ocrEnabled":true}}"#,
+        )
+        .unwrap();
+        let out = load(&p).unwrap();
+        let c = out.settings.converter;
+        assert!(c.recursive);
+        assert_eq!(c.naming, OutputNaming::FullName);
+        assert!(!c.overwrite);
+        assert_eq!(c.output_dir, None);
+        assert!(
+            c.ocr_enabled,
+            "el valor guardado se conserva; la UI lo muestra deshabilitado"
+        );
+
+        // Ida y vuelta: los nombres se escriben en camelCase y se leen igual.
+        let (store, _) = SettingsStore::open(p.clone()).unwrap();
+        store.save().unwrap();
+        let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(back["converter"]["naming"], "fullName");
+        assert_eq!(back["converter"]["ocrEmbeddedImages"], false);
+        assert_eq!(back["converter"]["outputDir"], serde_json::Value::Null);
+    }
+
     #[test]
     fn translator_fields_added_in_0_2_default_when_missing() {
         let d = tempfile::tempdir().unwrap();
@@ -440,7 +505,7 @@ mod tests {
         )
         .unwrap();
         let (store, out) = SettingsStore::open(p.clone()).unwrap();
-        assert_eq!(out.migrated_from, None);
+        assert_eq!(out.migrated_from, Some(1));
         let t = store.get().translator;
         assert_eq!(t.source_lang, "es");
         assert!(t.auto_copy);
@@ -448,19 +513,64 @@ mod tests {
         assert_eq!(t.protected_terms, vec!["NORDIC SEA".to_string()]);
         assert!(!t.auto_translate);
         assert_eq!((t.window_width, t.window_height), (560, 440));
+        assert_eq!(t.online_engine, OnlineEngine::Gtx);
         // Y se guardan con nombres camelCase.
         store.save().unwrap();
         let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(back["translator"]["autoTranslate"], false);
         assert_eq!(back["translator"]["windowWidth"], 560);
         assert_eq!(back["translator"]["windowHeight"], 440);
+        assert_eq!(back["translator"]["onlineEngine"], "gtx");
+    }
+
+    /// Migración 1 → 2 (motor en línea por defecto = Google): todo archivo v1 pasa a `gtx` una sola vez,
+    /// también el que tenía `none`, DeepL o Azure. Un archivo ya en v2 con «solo offline» se respeta.
+    #[test]
+    fn v1_online_engine_moves_to_gtx_once() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        for old in [r#""none""#, r#""deepl""#, r#""azure""#] {
+            std::fs::write(
+                &p,
+                format!(r#"{{"schemaVersion":1,"translator":{{"onlineEngine":{old},"azureRegion":"westeurope"}}}}"#),
+            )
+            .unwrap();
+            let (store, out) = SettingsStore::open(p.clone()).unwrap();
+            assert_eq!(out.migrated_from, Some(1), "{old}");
+            assert_eq!(store.get().translator.online_engine, OnlineEngine::Gtx, "{old}");
+            assert!(
+                store.get().translator.online_notice_pending,
+                "{old}: aviso de cambio de motor"
+            );
+            assert!(d.path().join("settings.json.v1.bak").exists());
+            std::fs::remove_file(d.path().join("settings.json.v1.bak")).unwrap();
+        }
+        // Ya migrado: el usuario que elige «solo offline» lo conserva al reabrir.
+        std::fs::write(&p, r#"{"schemaVersion":2,"translator":{"onlineEngine":"none"}}"#).unwrap();
+        let (store, out) = SettingsStore::open(p.clone()).unwrap();
+        assert_eq!(out.migrated_from, None);
+        assert_eq!(store.get().translator.online_engine, OnlineEngine::None);
+        assert!(!store.get().translator.online_notice_pending);
+        // Un valor desconocido escrito a mano se lee como gtx (nunca invalida el archivo).
+        std::fs::write(&p, r#"{"schemaVersion":2,"translator":{"onlineEngine":"deepl"}}"#).unwrap();
+        let out = load(&p).unwrap();
+        assert_eq!(out.settings.translator.online_engine, OnlineEngine::Gtx);
+    }
+
+    #[test]
+    fn new_installs_are_online_by_default() {
+        let d = tempfile::tempdir().unwrap();
+        let (store, out) = SettingsStore::open(d.path().join("settings.json")).unwrap();
+        assert!(out.created);
+        assert_eq!(store.get().schema_version, 2);
+        assert_eq!(store.get().translator.online_engine, OnlineEngine::Gtx);
     }
 
     #[test]
     fn wrong_types_fall_back_to_defaults() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("settings.json");
-        std::fs::write(&p, r#"{"schemaVersion":1,"clipnotes":{"windowWidth":"ancho"}}"#).unwrap();
+        std::fs::write(&p, r#"{"schemaVersion":2,"clipnotes":{"windowWidth":"ancho"}}"#).unwrap();
         let out = load(&p).unwrap();
         assert_eq!(out.settings.clipnotes.window_width, 360);
     }

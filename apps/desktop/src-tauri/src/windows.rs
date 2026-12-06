@@ -1,5 +1,6 @@
-//! Ventanas: ClipNotes y Traductor se precrean ocultas; Configuración, Acerca de y Convertidor se
-//! crean al abrirlas y se destruyen al cerrarlas. Cerrar una ventana nunca termina la app.
+//! Ventanas: ClipNotes, Traductor y Convertidor se crean ocultas la primera vez y se ocultan al cerrarlas
+//! (conservan su estado); Configuración y Acerca de se destruyen al cerrarlas. Cerrar una ventana nunca
+//! termina la app.
 
 use std::time::{Duration, Instant};
 
@@ -57,7 +58,10 @@ impl WindowKind {
 
     /// Ventanas precreadas: se ocultan en vez de destruirse.
     pub fn is_persistent(self) -> bool {
-        matches!(self, WindowKind::ClipNotes | WindowKind::Translator)
+        matches!(
+            self,
+            WindowKind::ClipNotes | WindowKind::Translator | WindowKind::Converter
+        )
     }
 
     pub const ALL: [WindowKind; 5] = [

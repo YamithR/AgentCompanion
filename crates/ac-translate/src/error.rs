@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 pub enum EngineId {
     /// Motor local (OPUS-MT en el worker `mt`).
     Offline,
-    /// DeepL API.
+    /// Google Translate (endpoint web `translate_a/single`, sin clave): motor en línea por defecto.
+    Gtx,
+    /// DeepL API (código conservado, fuera del flujo principal).
     Deepl,
-    /// Azure Translator v3.
+    /// Azure Translator v3 (código conservado, fuera del flujo principal).
     Azure,
 }
 
@@ -18,6 +20,7 @@ impl EngineId {
     pub fn as_str(self) -> &'static str {
         match self {
             EngineId::Offline => "offline",
+            EngineId::Gtx => "gtx",
             EngineId::Deepl => "deepl",
             EngineId::Azure => "azure",
         }
@@ -61,6 +64,9 @@ pub enum TranslateError {
     /// Clave inválida o sin permisos.
     #[error("autenticación rechazada")]
     Auth,
+    /// El servicio bloquea estas peticiones (HTTP 403 en el endpoint web de Google).
+    #[error("servicio bloqueado")]
+    Blocked,
     /// Respuesta inesperada (estado 4xx no clasificado, JSON inválido, número de textos distinto…).
     #[error("respuesta inválida: {0}")]
     BadResponse(String),
@@ -84,6 +90,7 @@ impl TranslateError {
             TranslateError::RateLimited { .. } => "rateLimited",
             TranslateError::Quota => "quota",
             TranslateError::Auth => "auth",
+            TranslateError::Blocked => "blocked",
             TranslateError::BadResponse(_) => "badResponse",
             TranslateError::Unavailable(_) => "unavailable",
             TranslateError::Cancelled => "cancelled",
@@ -100,6 +107,9 @@ mod tests {
     #[test]
     fn serde_shapes() {
         assert_eq!(serde_json::to_value(EngineId::Deepl).unwrap(), json!("deepl"));
+        assert_eq!(serde_json::to_value(EngineId::Gtx).unwrap(), json!("gtx"));
+        assert_eq!(EngineId::Gtx.as_str(), "gtx");
+        assert!(EngineId::Gtx.is_online());
         assert_eq!(
             serde_json::to_value(TranslateError::Timeout).unwrap(),
             json!({"kind": "timeout"})

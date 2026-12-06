@@ -60,7 +60,7 @@ Formato corto: contexto → decisión → consecuencias. Estado: *Aceptada* salv
 
 **Contexto.** El traductor original usaba el endpoint no oficial `gtx` por GET (429, captcha, URL demasiado larga) y fallaba sin red. Se pidió traducción **híbrida**.
 
-**Decisión.** Motor offline por defecto: `ct2rs` 0.11.4 (CTranslate2) con OPUS-MT es→en y en→es cuantizados int8 (~150 MB). Online opcional: DeepL API / Azure Translator F0 (claves en Credential Manager), timeout ~4 s y caída siempre al offline. **Plan B:** exportar los mismos modelos Marian a ONNX y ejecutarlos sobre `ort` en el worker. Se decide en el spike de la fase 1: si CTranslate2 no compila o no carga con MSVC, el plan B pasa a ser el A.
+**Decisión.** Motor offline por defecto: `ct2rs` 0.11.4 (CTranslate2) con OPUS-MT es→en y en→es cuantizados int8 (~150 MB). Online opcional (superado en 0.2.1 por ADR-013: gtx por defecto; DeepL/Azure ya no forman parte del flujo): timeout y caída siempre al offline. **Plan B:** exportar los mismos modelos Marian a ONNX y ejecutarlos sobre `ort` en el worker. Se decide en el spike de la fase 1: si CTranslate2 no compila o no carga con MSVC, el plan B pasa a ser el A.
 
 **Consecuencias.**
 - (+) Funciona sin internet; OPUS-MT es CC BY 4.0 (uso comercial con atribución).
@@ -116,3 +116,108 @@ Formato corto: contexto → decisión → consecuencias. Estado: *Aceptada* salv
 - (+) Un fallo nativo no tumba la bandeja; la RAM de los modelos se libera al cerrar el worker.
 - (+) `ac-worker convert` sirve como CLI de regresión sin UI.
 - (−) Latencia de arranque del worker en el primer uso (precarga opcional).
+
+---
+
+## ADR-010 — Marcadores de términos protegidos `<n>`
+
+**Contexto.** Los términos que no deben traducirse (IMO, B/L, UN/LOCODE, ETA/ETB/NOR/SOF y los del usuario) se sustituyen por marcadores antes de llamar al motor y se restauran después. Con OPUS-MT (CTranslate2 int8) un marcador puede perderse, duplicarse o cambiar de posición.
+
+**Decisión.** Marcador `<n>` (p. ej. `<0>`, `<1>`). Se eligió midiendo el modelo real (worker `mt`) con 48 frases marítimas es→en y en→es, de 1 a 5 marcadores por frase, índices ≥ 10 y marcadores al inicio y al final. Resultados, según el comentario de `crates/ac-translate/src/protect.rs`: `<n>` 48/48 y `[n]` 48/48 sobreviven intactos; `{n}` 47/48; `ZZnZ` 47/48; `[[n]]` 22/24; `__Tn__` 22/24; `#n#` 23/24; `§n` 20/24; `XTn` 24/24 pero reordena el término como adjetivo; `⟦n⟧` 0/24 (fuera del vocabulario SentencePiece, se traduce a `⁇`). Se prefirió `<n>` a `[n]` porque `[1]` es habitual en textos (referencias) y `<n>` mantuvo mejor la posición del término.
+
+**Tratamiento de los restos.** Si el texto original ya contiene algo con forma de marcador (`<3>`), se protege también. Los marcadores perdidos se reinsertan por posición y se avisa (`placeholderLost:<N>`); los duplicados y los desconocidos se descartan.
+
+**Consecuencias.**
+- (+) Sobrevive a la traducción en las pruebas medidas y no lo confunde con texto del usuario.
+- (−) La medición es de 48 frases y de un solo modelo CTranslate2; los números de `[[n]]`, `__Tn__`, `#n#` y `§n` salen de 24 casos. Repetir la medición si cambia el modelo.
+- (−) Los online (DeepL, Azure) reciben `<n>` como texto normal; no se ha medido su comportamiento con marcadores en pruebas en vivo (solo con servidores simulados).
+
+---
+
+## ADR-011 — Segmentación que conserva la estructura byte a byte
+
+**Contexto.** Los documentos marítimos tienen líneas, sangrías, viñetas, columnas de datos y saltos de línea que deben sobrevivir a la traducción. Un motor que recibe un bloque y lo reescribe pierde esa forma.
+
+**Decisión.** `ac-translate::segment` parte el texto en `Segment { pre, body, post, translate }`. La concatenación de `pre + body + post` reproduce el texto original byte a byte. Solo `body` se traduce; `pre` (sangría y viñeta, solo en la primera oración de cada línea) y `post` (espacios entre oraciones y, al final de línea, el salto `\r\n`/`\n`) se copian tal cual. Cuerpos vacíos, solo números o puntuación, URL y correos no se traducen. Los trozos que van a un motor se agrupan por lotes: DeepL usa 50 elementos y 30 000 caracteres por petición; el worker acepta hasta 4096 segmentos por `translate_batch`; la app envía trozos de 512 segmentos.
+
+**Consecuencias.**
+- (+) La estructura se conserva por construcción; hay una prueba de propiedades (proptest, 512 casos) sobre la reconstrucción.
+- (+) El número de peticiones online es predecible (`request_count`), lo que alimenta el presupuesto de tiempo.
+- (−) Las oraciones se separan con heurísticas; una abreviatura mal detectada parte una frase. Aceptado: el reensamblado no depende de ello.
+
+---
+
+## ADR-012 — rustls con el proveedor `ring` y verificador del sistema
+
+**Contexto.** Las llamadas a DeepL y Azure necesitan TLS sin OpenSSL. `aws-lc-rs` obliga a una cadena de compilación C/CMake adicional en el equipo de desarrollo (ya se usa CMake para CTranslate2).
+
+**Decisión.** `reqwest` con `rustls-no-provider` y `rustls` 0.23 con la feature `ring` (`rustls::crypto::ring::default_provider()`). El verificador de certificados es `rustls-platform-verifier` (almacén de Windows, incluida la confianza de empresa). Sin redirecciones, sin proxy para `localhost`/`127.0.0.1`, timeouts de conexión 4 s y de petición 15 s, y URL base en `https` salvo `localhost` (pruebas). El compilador marca `ring` como obsoleto en esta versión (`#[allow(deprecated)]`, con comentario).
+
+**Consecuencias.**
+- (+) Sin C/CMake adicional para TLS; el almacén de certificados del sistema respeta proxies de empresa con CA propia.
+- (−) `ring` no ofrece intercambio de claves poscuántico; TLS 1.3 con X25519 sigue siendo seguro para este uso. Revisar si `ring` deja de mantenerse.
+- (−) El `#[allow(deprecated)]` debe retirarse si se migra de proveedor.
+
+## ADR-013 — gtx de Google como motor en línea por defecto (versión 0.2.1)
+
+**Contexto.** El NeoTraductor original traducía con el endpoint no oficial `translate.googleapis.com/translate_a/single` (`client=gtx`), sin claves ni configuración. El ADR-005 había dejado DeepL/Azure como opción con claves, lo que obligaba al usuario a configurar algo antes de que el traductor online funcionara. El usuario pidió online por defecto, sin claves ni ajustes extra.
+
+**Decisión.** `GtxEngine` es el motor online por defecto: `POST` con los parámetros en el cuerpo (no GET, para evitar límites de URL), `client=gtx`, `dt=t`, `ie`/`oe=UTF-8`, `sl` (`auto` si el usuario elige auto), `tl`, `q`. Timeout total de 6 s que cubre conexión, cabeceras y cuerpo (NT-2); trozos de ≤1500 caracteres unidos por salto de línea, con respuesta que debe tener exactamente tantas líneas como segmentos; parseo estricto del array anidado; cuerpo limitado a 1 MiB; sin cookies ni redirecciones; User-Agent que identifica la app sin datos del usuario. 429 → `RateLimited`, 403 → `Blocked`, 5xx → `Unavailable`, cualquier otra cosa inválida → `BadResponse`; todo cae al offline (OPUS-MT) con aviso y, tras 429/403, enfriamiento de 60 s. DeepL y Azure quedan compilados pero fuera del flujo principal.
+
+**Riesgos y mitigaciones.**
+- (−) El endpoint **no es una API pública**: puede cambiar de forma, bloquear o limitar sin aviso, y los términos de Google no lo permiten explícitamente para uso en aplicaciones. Mitigación: el offline siempre está disponible, el parser es estricto (forma inesperada = fallo controlado), la app no reintenta en bucle y el usuario tiene *Usar solo offline*.
+- (−) **Privacidad:** el texto se envía a Google. Mitigación: aviso en el README y en la UI, interruptor *Usar solo offline*, migración que muestra un aviso único (la elección migrada de 0.1.x no se restaura; ver notas de la versión).
+- (−) Google puede recortar espacios de los trozos; se añade un espacio defensivamente. No verificado contra el servicio real más allá de la prueba de humo manual.
+- Pruebas automáticas con servidor loopback: nunca se envían datos a Google (`tests/gtx_mock.rs`); la prueba real está en `tests/gtx_smoke.rs` (`#[ignore]`, manual).
+
+**Consecuencias.**
+- (+) Traducción online que funciona al instalar, igual que la versión original.
+- (−) Dependencia de un servicio no oficial; hay que vigilar el fallo de gtx en cada release (la app degrada a offline).
+
+---
+
+## ADR-014 — Modelo intermedio `Doc` y normalizador determinista (versión 0.3.0)
+
+**Contexto.** MarkItDown mezclaba lectura de formato y escritura de Markdown: cada lector escribía directamente su salida, así que las mismas reglas de escape, tablas y listas se repetían (y se rompían) por formato. El Convertidor debe producir el mismo Markdown para el mismo archivo, sin depender del orden de las bibliotecas de terceros ni de su salida.
+
+**Decisión.** Cada formato tiene un lector (`FormatReader`) que produce un `Doc` con bloques (`Heading`, `Para`, `Markdown`, `List`, `Table`, `Code`, `Image`, `PageBreak`). `render_markdown` es la única función que escribe Markdown:
+- El texto literal (`Para`, `Heading`, elementos de lista y celdas) se escapa al escribirse (`_`, `*`, `<`, `[`, `]`, `\`, marcadores de bloque al inicio de línea). Los bloques `Markdown` (salida de htmd) se emiten tal cual para no escapar dos veces.
+- Las tablas usan la primera fila como cabecera GFM; los pipes y las barras invertidas de las celdas se escapan (primero la barra, luego el pipe).
+- Las listas consecutivas se agrupan en un solo bloque; los niveles anidados se aplanan.
+- Los PDF no dependen de pdfium en el crate: el llamante implementa `PdfTextSource` (en la app, el worker `ocr` extrae texto página a página). Una página sin texto se informa en `pagesWithoutText` como candidata a OCR (fase 5).
+- Las imágenes se registran como `Image { alt }`; el OCR llegará en la fase 5 sin cambiar el modelo.
+
+**Riesgos y mitigaciones.**
+- (−) El escape cambia la salida de los TXT y de los párrafos de DOCX/PPTX (un `*` literal ya no se convierte en énfasis accidental, pero sí se escapa). Mitigación: comportamiento documentado; pruebas `plain_text_is_escaped_but_markdown_blocks_are_not` y `list_items_and_entities_are_escaped`.
+- (−) El modelo es más pobre que un DOM: no hay `start` en listas ni estilos por celda. Se acepta: el objetivo es Markdown legible para documentos de oficina, no una conversión fiel de maquetación.
+- (+) Determinismo comprobable (misma entrada → mismos bytes), un solo punto de escape y tests de integración por formato (`tests/convert.rs`).
+
+**Consecuencias.** Añadir un formato exige solo un lector nuevo y su entrada en `reader_for`. El normalizador no conoce formatos.
+
+## ADR-015 — Límites para entrada no confiable (versión 0.3.0)
+
+**Contexto.** Los documentos del Convertidor llegan de correos y carpetas compartidas: son entrada hostil. Riesgos: zip bombs (ZIP pequeño que se descomprime a gigabytes), XML con entidades externas o anidamiento profundo, HTML que agota la pila, hojas de cálculo con un área declarada enorme y carpetas con millones de entradas.
+
+**Decisión.** Límites por defecto en `ac_convert::Limits`, aplicados antes de asignar memoria:
+
+| Límite | Valor | Aplicación |
+|---|---|---|
+| Tamaño de entrada | 200 MiB | antes de leer el archivo |
+| Entradas de ZIP | 10 000 | DOCX, PPTX, XLSX, ODS |
+| Bytes descomprimidos (suma de tamaños declarados y leídos) | 512 MiB | guarda contra zip bombs |
+| XML descomprimido o de entrada | 64 MiB | lectores XML y ZIP |
+| Profundidad XML / HTML | 256 | `xmldom` y comprobación previa a htmd |
+| Nodos XML | 4 000 000 | |
+| Texto estructurado (JSON/XML) | 4 MiB | truncado con aviso |
+| Páginas PDF | 5 000 | |
+| Área de hoja (celdas) | 10 000 000 | `sheetArea`: se rechaza antes de reservar |
+
+Reglas transversales: cualquier DTD se rechaza (sin expansión de entidades externas ni internas); no hay red; el HTML se convierte en un hilo con pila de 64 MiB; un pánico de un lector se convierte en `Corrupt`. En la app, además: como máximo 5 000 archivos por trabajo, 100 000 entradas de directorio, profundidad 32, 10 000 rutas por petición, enlaces simbólicos y junctions no se siguen, y las filas de omitidos se acotan (2 000) con su recuento. Las cancelaciones se comprueban entre unidades de trabajo.
+
+**Riesgos y mitigaciones.**
+- (−) Los límites no cubren aún todos los formatos: ODS y XLS se analizan con calamine, que no permite comprobar el área antes de parsear. Pendiente.
+- (−) El PDF de la app no tiene tope de páginas en el worker ni límite por línea en `read_lines`: pendiente (el worker no es propiedad del crate).
+- (−) Un enlace simbólico puede cambiarse entre la expansión de la carpeta y la lectura. Se reduce la ventana (comprobación justo antes de convertir), pero no se cierra; cerrarla requiere apertura sin seguir enlaces en `ac-convert`.
+- (+) Las pruebas de límites son automáticas (`tests/convert.rs`, pruebas de `html.rs`, `xlsx_sparse_huge_area_is_refused_before_allocation`) y la zip bomb se comprobó en la app debug.
+
+**Consecuencias.** Un documento que supera un límite falla solo su fila, con un código (`Limit("uncompressedBytes")`, etc.); el resto de la cola continúa.

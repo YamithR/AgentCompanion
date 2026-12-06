@@ -7,21 +7,30 @@
 
 mod azure;
 mod deepl;
+mod gtx;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use azure::AzureEngine;
 pub use deepl::DeepLEngine;
+pub use gtx::{GTX_ENDPOINT, GTX_MAX_BUDGET, GTX_REQUEST_TIMEOUT, GtxEngine};
 
 use crate::error::TranslateError;
 
-/// Timeout de cliente (segunda barrera; la cadena usa 4 s).
+/// Timeout de cliente de DeepL/Azure (segunda barrera; la cadena usa 4 s).
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Construye el cliente HTTP. Sin proxy para `localhost`/`127.0.0.1` (pruebas con servidores simulados).
+/// Construye el cliente HTTP con el timeout de DeepL/Azure.
 pub(crate) fn build_client(base_url: &str) -> Result<reqwest::Client, TranslateError> {
+    build_client_with(base_url, CLIENT_TIMEOUT)
+}
+
+/// Construye el cliente HTTP con un timeout total por petición (conexión + cabeceras + cuerpo).
+/// Sin proxy para `localhost`/`127.0.0.1` (pruebas con servidores simulados). Sin cookies (no está activado
+/// el almacén de cookies de `reqwest`) y sin redirecciones.
+pub(crate) fn build_client_with(base_url: &str, timeout: Duration) -> Result<reqwest::Client, TranslateError> {
     // `ring` no ofrece intercambio de claves poscuántico (de ahí la marca `deprecated` en rustls 0.23.48),
     // pero evita la cadena de compilación C/CMake de aws-lc-rs. TLS 1.3 con X25519 sigue siendo seguro.
     #[allow(deprecated)]
@@ -36,7 +45,7 @@ pub(crate) fn build_client(base_url: &str) -> Result<reqwest::Client, TranslateE
         .with_no_client_auth();
     let mut b = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .timeout(CLIENT_TIMEOUT)
+        .timeout(timeout)
         .connect_timeout(CONNECT_TIMEOUT)
         // Ninguna API necesita redirecciones; seguirlas reenviaría la clave (`Ocp-Apim-Subscription-Key`
         // no es una cabecera que reqwest quite al cambiar de host) y el texto del usuario a otro servidor.

@@ -22,6 +22,7 @@ serde_json.workspace = true
 ac-core.workspace = true
 ac-clipnotes.workspace = true
 ac-translate.workspace = true
+ac-convert.workspace = true
 ac-workerhost.workspace = true
 ac-selection.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "macros", "rt"] }

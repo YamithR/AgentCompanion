@@ -12,12 +12,15 @@ Corren en CI (`windows-latest`) en cada push y PR, junto con `cargo fmt --check`
 | Atajos | Parser/validador de atajos (`Ctrl+Alt+N`, combinaciones inválidas, choques con atajos de navegador/Explorer). |
 | ClipNotes | **Confinamiento a la raíz** (`canonicalize`, `..`, enlaces simbólicos/junctions, rutas UNC); listado por nivel solo con metadatos y un archivo bloqueado **no** corta la lista; "Volver" no sale de la raíz; búsqueda con límites de tamaño/tiempo; CRUD a la papelera. |
 | Traductor | `EngineChain` con motores *mock*: timeout → caída a offline; respuesta obsoleta descartada por *generation id*; errores clasificados (sin conexión, timeout, 429/cuota, parseo); segmentación por oraciones conservando saltos de línea; términos protegidos (IMO, B/L, UN/LOCODE, ETA/ETB/NOR/SOF). |
-| Convertidor | Normalizador determinista (misma entrada → mismos bytes); nombres de salida sin colisión (`informe.pdf.md`); nunca escribe junto al original sin permiso; clasificación por página (texto nativo vs OCR). |
+| Convertidor (`ac-convert`, 28 unitarias y 38 de integración en `tests/convert.rs`) | Normalizador determinista y escape de Markdown; tablas con cabecera, pipes y barras invertidas; un test por formato con archivos generados en memoria (DOCX, PPTX, XLSX con fechas y errores, ODS, CSV con delimitador detectado, JSON con orden y números originales, XML, HTML con profundidad y estilos, EML, MSG con HTML o solo RTF); PDF con `PdfTextSource` falso (páginas sin texto); límites (tamaño, ZIP, bytes descomprimidos, XML, hoja con área enorme, 100 000 filas vacías, sin medir tiempo); nombres de salida sin colisión y nombres reservados de Windows (`nul.docx`). |
+| Convertidor (app, `converter.rs`) | Validación de rutas y expansión (enlaces y junctions no seguidos, límites de archivos y de entradas, omitidos acotados); preflight de la carpeta de salida sin dejar restos; reserva de nombres de salida; reintento; `parse_pages` del worker `pdf_text`. |
 | Worker | Protocolo JSONL: `ping` → `{"ok":true,"pong":true,"version":..}`; línea inválida → `ok:false` sin terminar; respuestas concurrentes no se entrelazan (un único escritor); EOF → salida limpia. |
 
 Las pruebas que necesitan DLL/modelos (`vendor/`) se marcan `#[ignore]` o se activan solo si existe el directorio de recursos, para que `cargo test` funcione en un checkout sin `cargo xtask fetch`. En CI se ejecuta `cargo xtask fetch` antes, así que también pueden correr allí con `--include-ignored` cuando estén listas.
 
 ## 2. Corpus dorado (regresión de conversión)
+
+> Estado: la carpeta `tests/corpus` todavía no está en el repositorio. Esta sección describe el procedimiento previsto; la verificación manual actual está en la sección 6.
 
 ```
 tests/corpus/<caso>.<ext>      documento de entrada
@@ -90,3 +93,23 @@ VM: Windows 10 IoT/Enterprise **LTSC 21H2**, **sin WebView2, sin Office, sin int
 - [ ] **Actualizar** instalando la versión siguiente encima (`MajorUpgrade`): una sola entrada en "Programas", settings conservados.
 - [ ] **Desinstalar**: no quedan archivos en Program Files ni accesos directos; solo quedan los datos documentados en `%APPDATA%\AgentCompanion` y `%LOCALAPPDATA%\AgentCompanion`.
 - [ ] Defender/SmartScreen: anotar avisos (hasta que se firme el código en la fase 6).
+
+## 6. Corpus de muestras del Convertidor (manual, fuera del repositorio)
+
+El repositorio **no** incluye documentos reales: pueden contener datos de clientes o de buques. Las pruebas automáticas usan archivos generados en memoria (`crates/ac-convert/tests/common`). Para la prueba manual, cree una carpeta temporal fuera del repositorio (por ejemplo, `%TEMP%\ac-muestras`) con:
+
+| Archivo | Qué comprobar |
+|---|---|
+| `notas.txt` (UTF-8 con BOM y otro en Windows-1252) | Codificación y salto de línea; `_`, `*` y `<` salen escapados. |
+| `datos.csv` (separador `;` con decimales con coma, celdas con saltos de línea entre comillas) | Delimitador detectado; tabla GFM con pipes escapados. |
+| `datos.json` y `api.xml` | Orden de claves original; número escrito igual; bloque de código. |
+| `informe.docx` (encabezados, negrita, tabla, lista con estilo de lista) | Encabezados, tabla con cabecera, listas. |
+| `diapositivas.pptx` (3 diapositivas) | Orden según `presentation.xml`, no según el nombre del archivo. |
+| `hoja.xlsx` (fechas, una fórmula, un error `#DIV/0!`) | Fechas ISO, error como texto, fórmula con el valor calculado. |
+| `pagina.html` y `correo.eml` (HTML con `<style>` y `<script>`) | Sin CSS ni JavaScript en la salida. |
+| `escaneado.pdf` (sin capa de texto) y `con-texto.pdf` | Chip «Páginas sin texto»; texto del PDF con capa. |
+| `zip-bomba.docx` (entrada declarada de más de 512 MiB) | Fila en error «Supera un límite de seguridad». |
+| Un enlace o junction dentro de la carpeta | «Enlace o acceso directo (no se sigue)». |
+| `ejecutable.exe` | «Formato no soportado» (omitido sin error). |
+
+Procedimiento: convertir la carpeta con la app (Convertidor), con y sin *Sobrescribir*, y repetir la conversión para ver los nombres con sufijo (`notas.txt.md`, `notas.txt-2.md`). Alternativa sin interfaz: `ac-worker convert <archivos…> -o <salida>` (CLI de lotes; el PDF necesita el motor de PDF del worker, disponible en el build del MSI y en `cargo xtask build-worker`). Anote versión, fecha y resultados; no suba las salidas al repositorio.

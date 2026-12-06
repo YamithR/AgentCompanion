@@ -1,6 +1,6 @@
 //! Validación y normalización de la configuración recibida de la UI.
 
-use ac_core::settings::{OnlineEngine, Settings};
+use ac_core::settings::Settings;
 use serde::Serialize;
 
 use crate::hotkeys::{self, HotkeyAction};
@@ -39,7 +39,6 @@ pub fn normalize(s: &mut Settings) {
     }
     s.translator.source_lang = s.translator.source_lang.trim().to_ascii_lowercase();
     s.translator.target_lang = s.translator.target_lang.trim().to_ascii_lowercase();
-    s.translator.azure_region = s.translator.azure_region.trim().to_string();
     // Términos protegidos: sin espacios sobrantes, sin vacíos y sin duplicados (sin distinguir mayúsculas,
     // como los aplica `TermProtector`); se conserva la primera grafía.
     let mut seen = std::collections::HashSet::new();
@@ -114,9 +113,6 @@ fn validate_rest(s: &Settings) -> Result<(), FieldError> {
     }
     if t.source_lang == t.target_lang {
         return Err(err("translator.targetLang", "sameLanguages"));
-    }
-    if t.online_engine == OnlineEngine::Azure && t.azure_region.is_empty() {
-        return Err(err("translator.azureRegion", "required"));
     }
     if !(300..=4000).contains(&t.window_width) {
         return Err(err("translator.windowWidth", "outOfRange"));
@@ -211,10 +207,6 @@ mod tests {
         let mut s = Settings::default();
         s.translator.target_lang = "auto".into();
         assert_eq!(validate(&s).unwrap_err().code, "invalidLanguage");
-
-        let mut s = Settings::default();
-        s.translator.online_engine = OnlineEngine::Azure;
-        assert_eq!(validate(&s).unwrap_err().field, "translator.azureRegion");
 
         let mut s = Settings::default();
         s.clipnotes.extensions = vec!["txt".into(), "m d".into()];

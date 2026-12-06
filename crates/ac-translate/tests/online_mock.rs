@@ -155,6 +155,7 @@ fn batch(src: Lang, tgt: Lang, segs: &[&str]) -> SegmentBatch {
         src,
         tgt,
         segments: segs.iter().map(|s| s.to_string()).collect(),
+        auto_src: false,
     }
 }
 
@@ -442,17 +443,14 @@ async fn chain_429_falls_back_with_retry_info() {
 }
 
 #[tokio::test]
-async fn chain_auth_falls_back_with_warning() {
+async fn chain_auth_falls_back_with_fallback_warning() {
     let srv = start(Behavior::Respond(401, vec![], r#"{"error":{"code":401000}}"#.into())).await;
     let azure: Arc<dyn TranslateEngine> = Arc::new(AzureEngine::with_base_url("k", "r", &srv.base_url).unwrap());
     let chain = EngineChain::new(offline()).with_primary(Some(azure));
     let out = chain.translate(req("Hola.")).await.unwrap();
     assert_eq!(out.engine, EngineId::Offline);
     assert_eq!(out.fell_back_from, Some((EngineId::Azure, TranslateError::Auth)));
-    assert_eq!(
-        out.warnings,
-        vec!["onlineAuth:azure".to_string(), "onlineFallback:azure:auth".to_string()]
-    );
+    assert_eq!(out.warnings, vec!["onlineFallback:azure:auth".to_string()]);
 }
 
 #[tokio::test]
@@ -504,6 +502,7 @@ fn online_engines_report_their_request_count() {
         src: Lang::Es,
         tgt: Lang::En,
         segments: segs,
+        auto_src: false,
     };
     assert_eq!(deepl.request_count(&b), 4);
     assert_eq!(azure.request_count(&b), 2);
