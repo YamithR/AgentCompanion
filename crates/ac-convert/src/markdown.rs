@@ -47,15 +47,27 @@ fn render_block(block: &Block) -> String {
         }
         Block::Table { rows } => render_table(rows),
         Block::Code { lang, text } => render_code(lang, text),
-        Block::Image { alt } => {
-            let alt = one_line(alt);
-            if alt.is_empty() {
-                "_[imagen]_".to_owned()
+        Block::Image { alt } => image_marker(alt),
+        Block::ImageText { alt, text } => {
+            let marker = image_marker(alt);
+            let body = clean_para(text, true);
+            if body.is_empty() {
+                marker
             } else {
-                format!("_[imagen: {alt}]_")
+                format!("{marker}\n\n{body}")
             }
         }
         Block::PageBreak => "---".to_owned(),
+    }
+}
+
+/// Marcador de imagen: `_[imagen: alt]_`, o `_[imagen]_` sin texto alternativo.
+fn image_marker(alt: &str) -> String {
+    let alt = one_line(alt);
+    if alt.is_empty() {
+        "_[imagen]_".to_owned()
+    } else {
+        format!("_[imagen: {alt}]_")
     }
 }
 
@@ -215,6 +227,26 @@ mod tests {
         let md = render_code("json", "a ```b``` c");
         assert!(md.starts_with("````json\n"));
         assert!(md.ends_with("\n````"));
+    }
+
+    #[test]
+    fn image_text_renders_marker_then_escaped_text() {
+        let doc = Doc {
+            blocks: vec![
+                Block::ImageText {
+                    alt: "Logo".into(),
+                    text: "Hola *mundo*".into(),
+                },
+                Block::ImageText {
+                    alt: String::new(),
+                    text: "Solo texto".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            render_markdown(&doc),
+            "_[imagen: Logo]_\n\nHola \\*mundo\\*\n\n_[imagen]_\n\nSolo texto\n"
+        );
     }
 
     #[test]

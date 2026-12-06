@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use super::FormatReader;
+use super::image::Pictures;
 use crate::ConvertError;
 use crate::ctx::Ctx;
 use crate::error::corrupt;
@@ -26,6 +27,7 @@ impl FormatReader for Pptx {
         let bullets = master_bullets(&mut zip, ctx)?;
 
         let mut out = Builder::default();
+        let mut seq = 0;
         for (number, name) in slides {
             ctx.check()?;
             let bytes =
@@ -36,7 +38,9 @@ impl FormatReader for Pptx {
                 text: format!("Diapositiva {number}"),
             });
             if let Some(tree) = root.child("cSld").and_then(|c| c.child("spTree")) {
-                shapes(tree, &bullets, &mut out);
+                let mut pics = Pictures::for_part(&mut zip, &name, seq, ctx)?;
+                shapes(tree, &bullets, &mut pics, &mut out, ctx)?;
+                seq = pics.seq;
             }
         }
         Ok(out.finish())
@@ -133,7 +137,13 @@ fn slide_number(name: &str) -> Option<u32> {
 }
 
 /// Recorre las formas de un árbol (grupos incluidos) en orden de dibujo.
-fn shapes(tree: &Element, bullets: &MasterBullets, out: &mut Builder) {
+fn shapes(
+    tree: &Element,
+    bullets: &MasterBullets,
+    pics: &mut Pictures<'_>,
+    out: &mut Builder,
+    ctx: &mut Ctx<'_>,
+) -> Result<(), ConvertError> {
     for shape in tree.child_elements() {
         match shape.name.as_str() {
             "sp" => {
@@ -155,12 +165,15 @@ fn shapes(tree: &Element, bullets: &MasterBullets, out: &mut Builder) {
                     .and_then(|c| c.attr("descr").or_else(|| c.attr("name")))
                     .unwrap_or("")
                     .to_owned();
-                out.block(Block::Image { alt });
+                let rid = shape.find_descendant("blip").and_then(|b| b.attr("embed"));
+                let block = pics.block(ctx, alt, rid)?;
+                out.block(block);
             }
-            "grpSp" => shapes(shape, bullets, out),
+            "grpSp" => shapes(shape, bullets, pics, out, ctx)?,
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// Viñeta heredada por nivel (0 a 8) del `bodyStyle` del patrón: `Some(true)` numerada, `Some(false)`

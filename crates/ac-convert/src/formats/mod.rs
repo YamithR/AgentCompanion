@@ -3,8 +3,11 @@
 mod csv;
 mod docx;
 mod eml;
+mod epub;
 mod html;
+mod image;
 mod json;
+mod legacy;
 mod msg;
 mod pdf;
 mod pptx;
@@ -21,7 +24,8 @@ use crate::ctx::Ctx;
 use crate::model::{Block, Doc};
 
 pub(crate) const SUPPORTED: &[&str] = &[
-    "txt", "csv", "json", "xml", "html", "htm", "docx", "pptx", "xlsx", "xls", "ods", "pdf", "eml", "msg",
+    "txt", "csv", "json", "xml", "html", "htm", "docx", "pptx", "xlsx", "xls", "ods", "pdf", "eml", "msg", "epub",
+    "doc", "ppt", "jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "gif",
 ];
 
 /// Lector de un formato. Recibe el contexto (límites, cancelación, informe).
@@ -42,7 +46,11 @@ pub(crate) fn reader_for(ext: &str) -> Option<&'static dyn FormatReader> {
         "xlsx" | "xls" | "ods" => &sheet::Sheet,
         "pdf" => &pdf::Pdf,
         "eml" => &eml::Eml,
+        "epub" => &epub::Epub,
+        "doc" => &legacy::Word,
+        "ppt" => &legacy::PowerPoint,
         "msg" => &msg::Msg,
+        "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" | "webp" | "gif" => &image::Image,
         _ => return None,
     })
 }

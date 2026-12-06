@@ -390,10 +390,17 @@ export type ConvertState = 'queued' | 'running' | 'done' | 'failed' | 'skipped';
 
 /** `FileReport` de ac_convert (camelCase). */
 export interface ConvertReport {
+  /** Códigos legibles por máquina: `ocrPageError:<n>`, `imagesSkipped:<n>`, `pdfPageError:<n>`… */
   warnings: string[];
   emptyOutput: boolean;
   imagesFound: number;
   pagesWithoutText: number[];
+  /** Páginas PDF (base 1) cuyo texto sale de OCR. */
+  ocrPages: number[];
+  /** Imágenes o fotogramas reconocidos con OCR. */
+  ocrImages: number;
+  /** Imágenes embebidas omitidas por tamaño. */
+  imagesSkipped: number;
 }
 
 /** `ConvertError` serializado (`{kind, detail}`). */
@@ -404,7 +411,8 @@ export type ConvertError =
   | { kind: 'limit'; detail: string }
   | { kind: 'encrypted' }
   | { kind: 'io'; detail: string }
-  | { kind: 'cancelled' };
+  | { kind: 'cancelled' }
+  | { kind: 'ocrUnavailable' };
 
 /** Evento `converter-progress`. `index` identifica el archivo dentro del trabajo. */
 export interface ConvertProgress {
@@ -431,6 +439,10 @@ export interface ConvertStartOptions {
   overwrite: boolean;
   outputDir: string | null;
   naming: OutputNaming;
+  /** OCR activo para este trabajo (ajuste de la ventana: solo true si el OCR está disponible). */
+  ocrEnabled: boolean;
+  /** OCR de imágenes embebidas (DOCX, PPTX, XLSX, ODS). Solo aplica si `ocrEnabled`. */
+  ocrEmbeddedImages: boolean;
 }
 
 export interface ConvertPreview {

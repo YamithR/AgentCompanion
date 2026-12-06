@@ -265,3 +265,37 @@ Los archivos **ODS y XLS no tienen aviso**: son hojas de cálculo que se convier
 **Decisión.** `Ctrl+Alt+C` abre la ventana del Convertidor por el mismo camino que la bandeja (`windows::show(WindowKind::Converter)`). Es configurable en *Configuración → Atajos* y se guarda en `settings.hotkeys.converter` (valor por defecto con `#[serde(default)]`, sin subir `SCHEMA_VERSION`). Un conflicto revierte el cambio, como con el resto de atajos.
 
 **Limitación.** No se pudo comprobar contra los atajos globales de otras aplicaciones instaladas ni contra la lista oficial de reservas de Windows. La prueba en vivo con el exe extraído del MSI 0.3.1 confirmó que la pulsación abre la ventana.
+
+## ADR-019 — OCR del Convertidor: decisión por página y motor único (versión 0.4.0)
+
+**Contexto.** MarkItDown-UI decidía el OCR sobre el PDF entero (MD-1), nunca leía las imágenes embebidas (MD-2), cambiaba de motor según la plataforma dentro de un mismo lote (MD-4) y no admitía BMP, TIFF ni WEBP (MD-3).
+
+**Decisión.**
+- **PDF**: cada página se clasifica con `ac_ocr::classify_page` (texto nativo, OCR o mixta) usando el texto nativo, el área de la página y el área cubierta por imágenes que da pdfium. Una página mixta usa el texto OCR solo si tiene al menos tantos caracteres como el nativo; si no, el nativo. Registro en el informe (`ocrPages`, `ocrPageFallback`).
+- **Imágenes embebidas** (DOCX, PPTX, XLSX/ODS): pasan por la política de `ac_ocr::should_ocr_image` dentro del worker. Las que no la superan se cuentan como `imagesSkipped`.
+- **Imágenes sueltas** (JPG, PNG, BMP, TIFF multipágina, WEBP, GIF): siempre se reconocen, sin política de tamaño.
+- **Motor**: PP-OCRv6 Small con PaddleEngine para todo el lote. Windows.Media.Ocr solo como respaldo, se marca `engine: "windows"` en la respuesta y no cambia a mitad de lote sin registrarlo.
+- El OCR vive en el worker `ocr` (proceso aislado). La app inyecta el motor mediante el trait `ac_convert::OcrSource`, así el crate de conversión sigue sin dependencias nativas y se prueba con un falso.
+
+**Riesgos y mitigaciones.**
+- (−) Página escaneada con capa de texto oculta y densa: se clasifica `Mixed` y puede duplicar contenido. Mitigación: si el OCR no supera al nativo, se conserva el nativo, nunca ambos.
+- (−) El OCR es lento en equipos sin AVX: el worker tiene timeouts (60 s por imagen, 120 s por página) y el trabajo se cancela matando el worker.
+- (+) Un único motor por lote: los resultados son reproducibles entre archivos.
+
+**Consecuencias.** El informe por archivo gana tres contadores (`ocrPages`, `ocrImages`, `imagesSkipped`). Los avisos nuevos son `ocrPageError:<n>`, `ocrImageError:<n>`, `ocrPageFallback:<n>` e `imagesSkipped:<n>`. Pendiente: medir CER con 30–50 páginas reales antes de congelar el modelo (docs/benchmark.md).
+
+## ADR-020 — OCR activado por defecto en el Convertidor (ajustes schema 3)
+
+**Contexto.** En 0.3.0 y 0.3.1 el OCR estaba desactivado porque no existía. Los ajustes guardados tienen `ocr_enabled: false`, valor que se escribió sin que el usuario lo eligiera.
+
+**Decisión.** Los valores por defecto pasan a `ocr_enabled: true` y `ocr_embedded_images: true`. `SCHEMA_VERSION` sube a 3 con una migración única que activa los dos ajustes y guarda una copia en `settings.v2.bak`. El modelo no se carga hasta el primer archivo que lo necesite (worker perezoso), así que el coste en reposo es cero.
+
+**Consecuencias.** El interruptor de OCR solo se activa si `ocrAvailable` es verdadero (ejecutable del worker y modelos presentes); si no, la interfaz explica el motivo.
+
+## ADR-021 — Extractor de pantalla: crate de captura separado (fase 6)
+
+**Contexto.** La captura por monitor con DPI distinto y la geometría de la selección se pueden probar sin ventanas, pero el overlay necesita código de interfaz. Mezclarlos impediría probar la geometría sin la app.
+
+**Decisión.** `crates/ac-screen` contiene la captura por monitor (BitBlt en píxeles físicos, DPI por monitor v2) y funciones puras de geometría (unión de monitores, normalización de la selección, recorte, monitor bajo el cursor). El overlay y el atajo `Ctrl+Alt+O` viven en la app y consumen ese crate. El OCR del extractor usa el mismo worker `ocr` que el convertidor (modo rápido con Windows.Media.Ocr, preciso con PaddleOCR).
+
+**Consecuencias.** Las pruebas de geometría cubren escalas 125 %, 150 % y 200 % y monitores con coordenadas negativas sin necesidad de pantalla.

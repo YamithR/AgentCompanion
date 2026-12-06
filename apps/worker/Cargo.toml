@@ -34,6 +34,12 @@ ct2rs = { version = "=0.11.4", default-features = false, features = ["sentencepi
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
 imageproc = { version = "0.27", default-features = false }
 ab_glyph = "0.2"
+# Lógica de OCR compartida con la app (orden de lectura, normalización, política de imágenes); pura, sin nativos.
+ac-ocr.workspace = true
+# Respaldo OCR de Windows (Windows.Media.Ocr); en otras plataformas el crate compila vacío.
+ac-winocr.workspace = true
+# TIFF multipágina: `image` solo decodifica la primera página. Misma versión que ya trae `image` en Cargo.lock.
+tiff = "0.11.3"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -6,12 +6,36 @@
 //!   `mt_models = {"es-en": {installed, loaded}, "en-es": {..}}` (`installed`: los archivos del modelo
 //!   están en disco; `loaded`: ya está cargado en este proceso). Un par está listo para traducir sin
 //!   error si `mt_available && installed`. `shutdown` → `{}` y termina.
-//! - `ocr`: `ocr_image {path}` → `{lines:[{text,bbox,confidence}], text, ms}`;
-//!   `pdf_text {path, page?}` → `{pages:[{index,width_pt,height_pt,text}]}` (límites: `limit_pages`
-//!   sin `page` si hay más de `pdf::MAX_PAGES_PER_REQUEST` páginas; `limit_lines` si el texto supera
-//!   `pdf::MAX_TEXT_LINES_PER_REQUEST` líneas);
-//!   `pdf_render {path, page?, dpi?, out}` → `{out, width, height}` (PNG);
-//!   `ocr_pdf_page {path, page?, dpi?}` → como `ocr_image`.
+//! - `ocr` (contrato C2; claves en snake_case):
+//!   - `image_info {path}` → `{frames, width, height, bytes}`. `frames` = páginas de un TIFF; 1 en el resto.
+//!     `width`/`height` son del primer fotograma; `bytes` es el tamaño del fichero.
+//!   - `ocr_image {path, frame?: u32 = 0, force?: bool = false}` →
+//!     `{skipped, skip_reason?: "small", frame, width, height, lines, text, engine, ms}`.
+//!     Sin `force` se aplica `ac_ocr::should_ocr_image(width, height, bytes_del_fichero)`; si no pasa,
+//!     `skipped = true`, `skip_reason = "small"`, `lines = []`, `text = ""` y `engine = null` (no hay OCR).
+//!     Con `force = true` siempre hay OCR. `lines` van en orden de lectura: `{text, bbox:[x0,y0,x1,y1], confidence}`
+//!     con `confidence` en 0..=1 (0.0 cuando el motor no la informa, en el respaldo `windows`). `text` es
+//!     `ac_ocr::normalize_text` sobre esas líneas. `engine` es `"paddle"` o `"windows"`.
+//!   - `pdf_text {path, page?}` → `{pages:[{index, width_pt, height_pt, image_area_pt2, text}]}`.
+//!     `image_area_pt2` es la suma de áreas de los objetos imagen de la página, acotada a la caja de página
+//!     (no recorre imágenes dentro de formularios). Límites: `limit_pages` sin `page` si hay más de
+//!     `pdf::MAX_PAGES_PER_REQUEST` páginas; `limit_lines` / `limit_bytes` si el texto supera
+//!     `pdf::MAX_TEXT_LINES_PER_REQUEST` / `pdf::MAX_TEXT_BYTES_PER_REQUEST`.
+//!   - `pdf_ocr_page {path, page? (base 0) = 0, dpi?: 300}` → `{text, lines, width, height, engine, ms}`.
+//!     Rasteriza con pdfium a `dpi` (72..=600, si no `bad_request`) y reconoce con `force = true`.
+//!     Una página fuera de rango responde `frame_out_of_range`.
+//!   - `pdf_render {path, page?, dpi?, out}` → `{out, width, height}` (PNG). Mismo `dpi` y mismas
+//!     validaciones que `pdf_ocr_page`.
+//!   - Límite de píxeles: antes de rasterizar se calcula el tamaño (caja de página en pt × `dpi` / 72) y, si
+//!     supera `imaging::MAX_DECODED_PIXELS` (150 Mpx), responde `limit_pixels` sin rasterizar. El bitmap de
+//!     pdfium se vuelve a comprobar antes de convertirlo a imagen.
+//!   - Errores: `ocr_unavailable` (no carga ORT ni los modelos y no hay respaldo de Windows con idioma),
+//!     `bad_input` (fichero ilegible, formato no soportado o corrupto), `bad_request` (argumentos),
+//!     `limit_pages`, `limit_lines`, `limit_bytes`, `limit_pixels`, `frame_out_of_range`, `internal`.
+//!   - Motor: PaddleOCR (PP-OCRv6 Small). Si no se puede crear, respaldo `ac_winocr` (solo Windows) con el
+//!     primer idioma instalado `es*`, luego `en*`, luego el primero (`engine = "windows"`).
+//!   - Los timeouts por petición (60 s imagen, 120 s página PDF) los aplica el cliente: el worker es
+//!     secuencial y cancelar significa matar el proceso.
 //! - `mt`: `translate {text, src, tgt}` → `{text, ms}`;
 //!   `translate_batch {segments:[..], src, tgt}` → `{translations:[..], ms}` (mismo orden y longitud;
 //!   cada segmento conserva sus saltos de línea; todas las líneas van juntas al modelo);
@@ -25,8 +49,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Result;
+use image::DynamicImage;
 use serde_json::{Map, Value, json};
 
+use crate::imaging::{self, OcrDecision};
 use crate::ocr::{OcrEngine, PaddleEngine};
 use crate::pdf::{self, PdfEngine};
 use crate::protocol::{ProtoError, Request, Writer, error_response, ok_response};
@@ -83,13 +109,46 @@ fn pdf_error(e: anyhow::Error) -> ProtoError {
     }
 }
 
+/// `frame` opcional (base 0, rango `u32`).
+fn frame_arg(req: &Request) -> Result<u32, ProtoError> {
+    let f = req.u64_arg("frame", 0)?;
+    u32::try_from(f).map_err(|_| ProtoError::new("bad_request", "'frame' fuera de rango"))
+}
+
+/// `force` opcional (booleano, por defecto `false`).
+fn force_arg(req: &Request) -> Result<bool, ProtoError> {
+    match req.args.get("force") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ProtoError::new("bad_request", "'force' debe ser booleano")),
+    }
+}
+
+/// Error de reconocimiento: las imágenes que el motor no admite son `bad_input`; el resto, `internal`.
+fn ocr_error(e: anyhow::Error) -> ProtoError {
+    match e.downcast_ref::<ac_winocr::WinOcrError>() {
+        Some(ac_winocr::WinOcrError::ImageTooLarge { .. } | ac_winocr::WinOcrError::InvalidImage(_)) => {
+            ProtoError::new("bad_input", format!("{e:#}"))
+        }
+        _ => ProtoError::internal(e),
+    }
+}
+
+/// Motor de OCR activo y el nombre que recibe el cliente (`paddle` | `windows`).
+struct OcrBackend {
+    name: &'static str,
+    engine: Box<dyn OcrEngine>,
+}
+
 pub struct State {
     role: Role,
     res: Resources,
-    ocr: Option<PaddleEngine>,
+    ocr: Option<OcrBackend>,
     pdf: Option<PdfEngine>,
     mt: HashMap<(String, String), mt::Translator>,
     debug_cmds: bool,
+    /// Si es `false`, no se intenta el respaldo de Windows (las pruebas lo desactivan).
+    windows_fallback: bool,
 }
 
 impl State {
@@ -101,6 +160,7 @@ impl State {
             pdf: None,
             mt: HashMap::new(),
             debug_cmds: std::env::var(DEBUG_CMDS_ENV).is_ok_and(|v| v == "1"),
+            windows_fallback: true,
         }
     }
 
@@ -117,14 +177,57 @@ impl State {
         Value::Object(m)
     }
 
-    fn ocr_engine(&mut self) -> Result<&mut PaddleEngine, ProtoError> {
+    /// PaddleOCR: ORT por ruta absoluta y luego los modelos. El error es texto para el respaldo.
+    fn paddle(&self) -> Result<PaddleEngine, String> {
+        ocr::init_ort(&self.res.ort_dll()).map_err(|e| format!("{e:#}"))?;
+        let t = Instant::now();
+        let eng = PaddleEngine::new(&self.res.ocr_dir()).map_err(|e| format!("{e:#}"))?;
+        tracing::info!(ms = t.elapsed().as_millis() as u64, "motor OCR PaddleOCR listo");
+        Ok(eng)
+    }
+
+    /// Motor de OCR: PaddleOCR; si no se puede crear, el respaldo de Windows (solo con idioma instalado).
+    /// Si ninguno sirve, `ocr_unavailable` con los dos motivos. Un fallo se reintenta en la siguiente petición.
+    fn ocr_backend(&mut self) -> Result<&mut OcrBackend, ProtoError> {
         if self.ocr.is_none() {
-            ocr::init_ort(&self.res.ort_dll()).map_err(|e| ProtoError::new("ocr_unavailable", format!("{e:#}")))?;
-            let t = Instant::now();
-            let eng = PaddleEngine::new(&self.res.ocr_dir())
-                .map_err(|e| ProtoError::new("ocr_unavailable", format!("{e:#}")))?;
-            tracing::info!(ms = t.elapsed().as_millis() as u64, "motor OCR listo");
-            self.ocr = Some(eng);
+            let paddle_err = match self.paddle() {
+                Ok(eng) => {
+                    self.ocr = Some(OcrBackend {
+                        name: "paddle",
+                        engine: Box::new(eng),
+                    });
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            if let Some(pe) = paddle_err {
+                let fallback = if self.windows_fallback {
+                    ocr::windows_fallback().map_err(|e| format!("{e:#}"))
+                } else {
+                    Ok(None)
+                };
+                match fallback {
+                    Ok(Some(engine)) => {
+                        tracing::warn!("PaddleOCR no disponible; se usa el respaldo de Windows: {pe}");
+                        self.ocr = Some(OcrBackend {
+                            name: "windows",
+                            engine,
+                        });
+                    }
+                    Ok(None) => {
+                        return Err(ProtoError::new(
+                            "ocr_unavailable",
+                            format!("PaddleOCR no disponible ({pe}); sin idioma de OCR de Windows"),
+                        ));
+                    }
+                    Err(fe) => {
+                        return Err(ProtoError::new(
+                            "ocr_unavailable",
+                            format!("PaddleOCR no disponible ({pe}); respaldo de Windows: {fe}"),
+                        ));
+                    }
+                }
+            }
         }
         Ok(self.ocr.as_mut().expect("inicializado"))
     }
@@ -178,11 +281,21 @@ impl State {
                 tracing::warn!(code, "debug_exit: saliendo sin responder");
                 std::process::exit(code as i32);
             }
+            (Role::Ocr, "image_info") => {
+                let path = PathBuf::from(req.str_arg("path")?);
+                let info = imaging::info(&path)?;
+                out.insert("frames".into(), json!(info.frames));
+                out.insert("width".into(), json!(info.width));
+                out.insert("height".into(), json!(info.height));
+                out.insert("bytes".into(), json!(info.bytes));
+            }
             (Role::Ocr, "ocr_image") => {
                 let path = PathBuf::from(req.str_arg("path")?);
-                let img = image::open(&path)
-                    .map_err(|e| ProtoError::new("bad_input", format!("no se pudo leer {}: {e}", path.display())))?;
-                self.ocr_into(&img, &mut out)?;
+                let frame = frame_arg(req)?;
+                let force = force_arg(req)?;
+                let (img, bytes) = imaging::load_frame(&path, frame)?;
+                out.insert("frame".into(), json!(frame));
+                self.ocr_into(&img, bytes, force, &mut out)?;
             }
             (Role::Ocr, "pdf_text") => {
                 let path = PathBuf::from(req.str_arg("path")?);
@@ -197,7 +310,7 @@ impl State {
                 let path = PathBuf::from(req.str_arg("path")?);
                 let dst = PathBuf::from(req.str_arg("out")?);
                 let page = page_arg(req)?;
-                let dpi = req.u64_arg("dpi", 300)? as f32;
+                let dpi = imaging::dpi_arg(req.args.get("dpi"))?;
                 let img = self.pdf_engine()?.render_page(&path, page, dpi).map_err(pdf_error)?;
                 img.save(&dst)
                     .map_err(|e| ProtoError::new("io", format!("{}: {e}", dst.display())))?;
@@ -205,12 +318,22 @@ impl State {
                 out.insert("width".into(), json!(img.width()));
                 out.insert("height".into(), json!(img.height()));
             }
-            (Role::Ocr, "ocr_pdf_page") => {
+            (Role::Ocr, "pdf_ocr_page") => {
                 let path = PathBuf::from(req.str_arg("path")?);
-                let page = page_arg(req)?;
-                let dpi = req.u64_arg("dpi", 300)? as f32;
-                let img = self.pdf_engine()?.render_page(&path, page, dpi).map_err(pdf_error)?;
-                self.ocr_into(&img, &mut out)?;
+                let page = optional_page_arg(req)?.unwrap_or(0);
+                let dpi = imaging::dpi_arg(req.args.get("dpi"))?;
+                let pdf = self.pdf_engine()?;
+                let count = pdf.page_count(&path).map_err(pdf_error)?;
+                if u32::try_from(page).unwrap_or(u32::MAX) >= count {
+                    return Err(ProtoError::new(
+                        "frame_out_of_range",
+                        format!("página {page} fuera de rango (hay {count})"),
+                    ));
+                }
+                let img = pdf.render_page(&path, page, dpi).map_err(pdf_error)?;
+                out.insert("page".into(), json!(page));
+                // Una página rasterizada para OCR se reconoce siempre (force = true).
+                self.ocr_into(&img, 0, true, &mut out)?;
             }
             (Role::Mt, "translate") => {
                 let text = req.str_arg("text")?.to_string();
@@ -259,14 +382,41 @@ impl State {
         Ok(out)
     }
 
-    fn ocr_into(&mut self, img: &image::DynamicImage, out: &mut Map<String, Value>) -> Result<(), ProtoError> {
+    /// Política de OCR (`force` la salta) y, si procede, reconocimiento. Rellena `out` con el contrato C2.
+    fn ocr_into(
+        &mut self,
+        img: &DynamicImage,
+        bytes: u64,
+        force: bool,
+        out: &mut Map<String, Value>,
+    ) -> Result<(), ProtoError> {
         let t = Instant::now();
-        let page = self.ocr_engine()?.recognize(img)?;
-        out.insert("text".into(), json!(page.text()));
-        out.insert(
-            "lines".into(),
-            serde_json::to_value(&page.lines).map_err(anyhow::Error::from)?,
-        );
+        let (w, h) = (img.width(), img.height());
+        out.insert("width".into(), json!(w));
+        out.insert("height".into(), json!(h));
+        match imaging::decide(force, w, h, bytes) {
+            OcrDecision::Skip { reason } => {
+                out.insert("skipped".into(), json!(true));
+                out.insert("skip_reason".into(), json!(reason));
+                out.insert("lines".into(), json!([]));
+                out.insert("text".into(), json!(""));
+                out.insert("engine".into(), Value::Null);
+            }
+            OcrDecision::Run => {
+                let backend = self.ocr_backend()?;
+                let name = backend.name;
+                let page = backend.engine.recognize(img).map_err(ocr_error)?;
+                imaging::check_ocr_lines(page.lines.len())?;
+                let (lines, text) = ocr::reading_output(page.lines);
+                out.insert("skipped".into(), json!(false));
+                out.insert(
+                    "lines".into(),
+                    serde_json::to_value(&lines).map_err(anyhow::Error::from)?,
+                );
+                out.insert("text".into(), json!(text));
+                out.insert("engine".into(), json!(name));
+            }
+        }
         out.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
         Ok(())
     }
@@ -461,6 +611,8 @@ mod tests {
         assert_eq!(pdf_error(e).code, "limit_pages");
         let e: anyhow::Error = pdf::check_text_lines(usize::MAX).unwrap_err().into();
         assert_eq!(pdf_error(e).code, "limit_lines");
+        let e: anyhow::Error = pdf::check_render_pixels(u64::MAX, 1).unwrap_err().into();
+        assert_eq!(pdf_error(e).code, "limit_pixels");
         assert_eq!(pdf_error(anyhow::anyhow!("otro")).code, "internal");
     }
 
@@ -469,5 +621,143 @@ mod tests {
         let mut s = state(Role::Ocr);
         let r = Request::parse(r#"{"id":1,"cmd":"pdf_text","path":"x.pdf"}"#).unwrap();
         assert_eq!(s.handle(&r).unwrap_err().code, "pdf_unavailable");
+    }
+
+    /// Estado sin respaldo de Windows: el OCR falla de forma determinista en cualquier máquina.
+    fn ocr_state() -> State {
+        let mut s = state(Role::Ocr);
+        s.windows_fallback = false;
+        s
+    }
+
+    fn tmp_png(w: u32, h: u32) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("img.png");
+        image::RgbImage::new(w, h).save(&p).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn image_info_reports_size_and_single_frame() {
+        let (_d, p) = tmp_png(16, 8);
+        let mut s = ocr_state();
+        let line = json!({"id":1,"cmd":"image_info","path":p}).to_string();
+        let body = s.handle(&Request::parse(&line).unwrap()).unwrap();
+        assert_eq!(body["frames"], json!(1));
+        assert_eq!(body["width"], json!(16));
+        assert_eq!(body["height"], json!(8));
+        assert!(body["bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn ocr_image_small_image_is_skipped_without_engine() {
+        let (_d, p) = tmp_png(16, 16);
+        let mut s = ocr_state();
+        let line = json!({"id":1,"cmd":"ocr_image","path":p}).to_string();
+        let body = s.handle(&Request::parse(&line).unwrap()).unwrap();
+        assert_eq!(body["skipped"], json!(true));
+        assert_eq!(body["skip_reason"], json!("small"));
+        assert_eq!(body["lines"], json!([]));
+        assert_eq!(body["text"], json!(""));
+        assert_eq!(body["engine"], Value::Null);
+        assert!(s.ocr.is_none(), "la política no debe arrancar el motor");
+    }
+
+    #[test]
+    fn ocr_image_forced_without_engine_is_unavailable() {
+        let (_d, p) = tmp_png(16, 16);
+        let mut s = ocr_state();
+        let line = json!({"id":1,"cmd":"ocr_image","path":p,"force":true}).to_string();
+        assert_eq!(
+            s.handle(&Request::parse(&line).unwrap()).unwrap_err().code,
+            "ocr_unavailable"
+        );
+    }
+
+    #[test]
+    fn ocr_image_frame_and_force_args_are_validated() {
+        let (_d, p) = tmp_png(16, 16);
+        let mut s = ocr_state();
+        let frame = json!({"id":1,"cmd":"ocr_image","path":p,"frame":1}).to_string();
+        assert_eq!(
+            s.handle(&Request::parse(&frame).unwrap()).unwrap_err().code,
+            "frame_out_of_range"
+        );
+        let neg = json!({"id":1,"cmd":"ocr_image","path":p,"frame":-1}).to_string();
+        assert_eq!(
+            s.handle(&Request::parse(&neg).unwrap()).unwrap_err().code,
+            "bad_request"
+        );
+        let force = json!({"id":1,"cmd":"ocr_image","path":p,"force":"sí"}).to_string();
+        assert_eq!(
+            s.handle(&Request::parse(&force).unwrap()).unwrap_err().code,
+            "bad_request"
+        );
+    }
+
+    #[test]
+    fn missing_image_is_bad_input_for_both_commands() {
+        let mut s = ocr_state();
+        for cmd in ["image_info", "ocr_image"] {
+            let line = json!({"id":1,"cmd":cmd,"path":"C:\\ac-no-existe\\x.png"}).to_string();
+            assert_eq!(
+                s.handle(&Request::parse(&line).unwrap()).unwrap_err().code,
+                "bad_input",
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdf_ocr_page_validates_dpi_before_loading_pdfium() {
+        let mut s = ocr_state();
+        for dpi in [71, 601] {
+            let line = json!({"id":1,"cmd":"pdf_ocr_page","path":"x.pdf","dpi":dpi}).to_string();
+            assert_eq!(
+                s.handle(&Request::parse(&line).unwrap()).unwrap_err().code,
+                "bad_request"
+            );
+        }
+        // Con un dpi válido sí se intenta cargar pdfium, que no existe en este estado.
+        let r = Request::parse(r#"{"id":1,"cmd":"pdf_ocr_page","path":"x.pdf","dpi":300}"#).unwrap();
+        assert_eq!(s.handle(&r).unwrap_err().code, "pdf_unavailable");
+    }
+
+    #[test]
+    fn pdf_render_validates_dpi_like_pdf_ocr_page() {
+        let mut s = ocr_state();
+        for dpi in [71, 601] {
+            let line = json!({"id":1,"cmd":"pdf_render","path":"x.pdf","out":"y.png","dpi":dpi}).to_string();
+            assert_eq!(
+                s.handle(&Request::parse(&line).unwrap()).unwrap_err().code,
+                "bad_request"
+            );
+        }
+    }
+
+    #[test]
+    fn ocr_commands_are_ocr_role_only() {
+        let mut s = state(Role::Mt);
+        for cmd in ["image_info", "pdf_ocr_page"] {
+            let line = json!({"id":1,"cmd":cmd,"path":"x"}).to_string();
+            assert_eq!(
+                s.handle(&Request::parse(&line).unwrap()).unwrap_err().code,
+                "unknown_cmd",
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn recognition_errors_map_to_protocol_codes() {
+        let too_big = anyhow::Error::from(ac_winocr::WinOcrError::ImageTooLarge {
+            width: 1,
+            height: 1,
+            max: 0,
+        });
+        assert_eq!(ocr_error(too_big).code, "bad_input");
+        let other = anyhow::Error::from(ac_winocr::WinOcrError::Unsupported);
+        assert_eq!(ocr_error(other).code, "internal");
+        assert_eq!(ocr_error(anyhow::anyhow!("motor caído")).code, "internal");
     }
 }

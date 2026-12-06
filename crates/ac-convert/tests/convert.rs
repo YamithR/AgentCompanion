@@ -57,6 +57,7 @@ fn zip_bomb_declared_size_is_refused() {
             ..Limits::default()
         },
         pdf: None,
+        ..Default::default()
     };
     assert_eq!(
         convert_with(&path, &opts).unwrap_err(),
@@ -75,6 +76,7 @@ fn zip_entry_count_is_limited() {
             ..Limits::default()
         },
         pdf: None,
+        ..Default::default()
     };
     assert_eq!(
         convert_with(&path, &opts).unwrap_err(),
@@ -236,6 +238,7 @@ fn pdf_pages_without_text_are_reported() {
     let opts = ConvertOptions {
         limits: Limits::default(),
         pdf: Some(&source),
+        ..Default::default()
     };
     let out = convert_with(&path, &opts).expect("pdf");
     assert_eq!(out.markdown, "Hola\n\n---\n\nFin\n");
@@ -293,6 +296,7 @@ fn unsupported_and_oversized_inputs() {
             ..Limits::default()
         },
         pdf: None,
+        ..Default::default()
     };
     assert_eq!(convert_with(&txt, &opts).unwrap_err(), ConvertError::TooLarge);
 }

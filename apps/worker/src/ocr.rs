@@ -162,6 +162,99 @@ impl OcrEngine for PaddleEngine {
     }
 }
 
+/// Convierte una línea del worker (`bbox` = `[x0, y0, x1, y1]`) a la de `ac_ocr` (`Rect`).
+/// La confianza se acota a 0..=1; un valor no finito pasa a 0.
+pub fn to_ac_line(l: &OcrLine) -> ac_ocr::OcrLine {
+    let b = l.bbox;
+    ac_ocr::OcrLine {
+        text: l.text.clone(),
+        bbox: ac_ocr::Rect {
+            x: b[0],
+            y: b[1],
+            w: (b[2] - b[0]).max(0.0),
+            h: (b[3] - b[1]).max(0.0),
+        },
+        confidence: clamp_confidence(l.confidence),
+    }
+}
+
+fn clamp_confidence(c: f32) -> f32 {
+    if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Líneas en orden de lectura (`ac_ocr::reading_order`) y su texto normalizado (`ac_ocr::normalize_text`).
+/// Cada línea sale una vez; la confianza ya viene acotada.
+pub fn reading_output(lines: Vec<OcrLine>) -> (Vec<OcrLine>, String) {
+    let ac: Vec<ac_ocr::OcrLine> = lines.iter().map(to_ac_line).collect();
+    let order = ac_ocr::reading_order(&ac);
+    let mut slots: Vec<Option<OcrLine>> = lines.into_iter().map(Some).collect();
+    let ordered: Vec<OcrLine> = order
+        .into_iter()
+        .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+        .map(|mut l| {
+            l.confidence = clamp_confidence(l.confidence);
+            l
+        })
+        .collect();
+    let joined = ordered.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    (ordered, ac_ocr::normalize_text(&joined))
+}
+
+/// Elige el idioma del respaldo de Windows entre los instalados: el primero cuyo subetiqueta primaria es
+/// `es`, luego `en`, y si no hay ninguno, el primero de la lista. `None` si no hay idiomas.
+pub fn pick_windows_language(installed: &[String]) -> Option<&str> {
+    let primary = |t: &str| t.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    for want in ["es", "en"] {
+        if let Some(t) = installed.iter().find(|t| primary(t) == want) {
+            return Some(t.as_str());
+        }
+    }
+    installed.first().map(String::as_str)
+}
+
+/// Motor de respaldo con `Windows.Media.Ocr`. No informa confianza (se devuelve 0.0).
+#[cfg(windows)]
+pub struct WindowsEngine(ac_winocr::WinOcr);
+
+#[cfg(windows)]
+impl OcrEngine for WindowsEngine {
+    fn recognize(&mut self, img: &DynamicImage) -> Result<OcrPage> {
+        let rgba = img.to_rgba8();
+        let page = self
+            .0
+            .recognize_rgba(rgba.width(), rgba.height(), rgba.as_raw())
+            .map_err(anyhow::Error::from)?;
+        let lines = page
+            .lines
+            .into_iter()
+            .filter(|l| !l.text.trim().is_empty())
+            .map(|l| OcrLine {
+                text: l.text.trim().to_string(),
+                bbox: l.bbox,
+                confidence: 0.0,
+            })
+            .collect();
+        Ok(OcrPage { lines })
+    }
+}
+
+/// Respaldo OCR: en Windows, el primer idioma instalado (`es`, `en`, otro) con `Windows.Media.Ocr`.
+/// `Ok(None)` si no hay ningún idioma de OCR instalado o si no es Windows.
+#[cfg(windows)]
+pub fn windows_fallback() -> Result<Option<Box<dyn OcrEngine>>> {
+    let langs = ac_winocr::available_languages();
+    let Some(tag) = pick_windows_language(&langs).map(str::to_owned) else {
+        return Ok(None);
+    };
+    let eng = ac_winocr::engine_for(&tag).with_context(|| format!("motor de OCR de Windows para {tag}"))?;
+    Ok(Some(Box::new(WindowsEngine(eng))))
+}
+
+#[cfg(not(windows))]
+pub fn windows_fallback() -> Result<Option<Box<dyn OcrEngine>>> {
+    Ok(None)
+}
+
 /// Orden de lectura simple: por filas (solape vertical) y dentro de la fila por x.
 pub fn sort_reading_order(lines: &mut [OcrLine]) {
     lines.sort_by(|a, b| {
@@ -194,5 +287,80 @@ mod tests {
         sort_reading_order(&mut v);
         let page = OcrPage { lines: v };
         assert_eq!(page.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn bbox_maps_to_rect_and_confidence_is_clamped() {
+        let l = OcrLine {
+            text: "x".into(),
+            bbox: [10.0, 20.0, 60.0, 35.0],
+            confidence: 1.7,
+        };
+        let a = to_ac_line(&l);
+        assert_eq!(
+            a.bbox,
+            ac_ocr::Rect {
+                x: 10.0,
+                y: 20.0,
+                w: 50.0,
+                h: 15.0
+            }
+        );
+        assert_eq!(a.confidence, 1.0);
+        let nan = OcrLine {
+            confidence: f32::NAN,
+            ..l.clone()
+        };
+        assert_eq!(to_ac_line(&nan).confidence, 0.0);
+        // Caja invertida: el ancho y el alto no son negativos.
+        let inv = OcrLine {
+            bbox: [5.0, 5.0, 1.0, 1.0],
+            ..l
+        };
+        assert_eq!(to_ac_line(&inv).bbox.w, 0.0);
+    }
+
+    #[test]
+    fn reading_output_orders_and_normalizes() {
+        let lines = vec![
+            OcrLine {
+                text: "  segunda   línea ".into(),
+                bbox: [0.0, 30.0, 80.0, 50.0],
+                confidence: 0.9,
+            },
+            OcrLine {
+                text: "derecha".into(),
+                bbox: [200.0, 0.0, 260.0, 20.0],
+                confidence: 0.8,
+            },
+            OcrLine {
+                text: "primera".into(),
+                bbox: [0.0, 0.0, 80.0, 20.0],
+                confidence: 2.0,
+            },
+        ];
+        let (ordered, text) = reading_output(lines);
+        let texts: Vec<&str> = ordered.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["primera", "derecha", "  segunda   línea "]);
+        assert_eq!(text, "primera\nderecha\nsegunda línea");
+        assert_eq!(ordered[0].confidence, 1.0);
+    }
+
+    #[test]
+    fn reading_output_handles_empty_page() {
+        let (ordered, text) = reading_output(Vec::new());
+        assert!(ordered.is_empty());
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn windows_language_prefers_spanish_then_english() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_windows_language(&s(&["fr-FR", "en-US", "es-ES"])), Some("es-ES"));
+        assert_eq!(pick_windows_language(&s(&["fr-FR", "en-GB"])), Some("en-GB"));
+        assert_eq!(pick_windows_language(&s(&["fr-FR", "de-DE"])), Some("fr-FR"));
+        // "esperanto" no es la subetiqueta "es".
+        assert_eq!(pick_windows_language(&s(&["esperanto", "de-DE"])), Some("esperanto"));
+        assert_eq!(pick_windows_language(&[]), None);
     }
 }

@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 /// Versión actual del esquema de configuración.
 ///
 /// - 1 → 2: el motor en línea por defecto pasa a Google (`gtx`, sin clave). Ver [`migrate_1_to_2`].
-pub const SCHEMA_VERSION: u32 = 2;
+/// - 2 → 3: el OCR del convertidor (imágenes sueltas y embebidas) se activa por defecto. Ver [`migrate_2_to_3`].
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Idioma de la interfaz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -187,9 +188,9 @@ impl Default for ConverterSettings {
     fn default() -> Self {
         Self {
             output_dir: None,
-            // OCR del convertidor aún no disponible (llega en 0.4.0): desactivado por defecto.
-            ocr_enabled: false,
-            ocr_embedded_images: false,
+            // Con el worker `ocr` y sus modelos instalados, el OCR va activado (esquema 3).
+            ocr_enabled: true,
+            ocr_embedded_images: true,
             recursive: false,
             overwrite: false,
             naming: OutputNaming::StemThenFullName,
@@ -274,6 +275,20 @@ fn migrate_1_to_2(value: &mut serde_json::Value) {
     }
 }
 
+/// 2 → 3: el OCR del convertidor (imágenes sueltas y embebidas) pasa a activado por defecto. Se aplica una
+/// sola vez, al cambiar la versión del archivo: quien lo desactive después conserva su elección.
+fn migrate_2_to_3(value: &mut serde_json::Value) {
+    if let Some(obj) = value.as_object_mut() {
+        let converter = obj
+            .entry("converter")
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if let Some(c) = converter.as_object_mut() {
+            c.insert("ocrEnabled".into(), serde_json::Value::Bool(true));
+            c.insert("ocrEmbeddedImages".into(), serde_json::Value::Bool(true));
+        }
+    }
+}
+
 /// Aplica las migraciones necesarias sobre el JSON crudo. Cada paso eleva la versión en 1.
 fn migrate(mut value: serde_json::Value) -> (serde_json::Value, Option<u32>) {
     let from = value.get("schemaVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -287,6 +302,7 @@ fn migrate(mut value: serde_json::Value) -> (serde_json::Value, Option<u32>) {
             // 0 → 1: archivo sin versión (no hay datos previos que transformar).
             0 => {}
             1 => migrate_1_to_2(&mut value),
+            2 => migrate_2_to_3(&mut value),
             _ => {}
         }
         v += 1;
@@ -336,8 +352,9 @@ pub fn load(path: &Path) -> Result<LoadOutcome> {
         tracing::warn!(error = %e, "configuración con tipos inválidos; se usan valores por defecto");
         Settings::default()
     });
-    if migrated_from.is_some() {
+    if matches!(migrated_from, Some(from) if from < 2) {
         // La migración 1→2 cambió el motor en línea: se avisa una vez, sin tocar la elección ya migrada.
+        // (La 2→3 solo toca el convertidor y no debe disparar este aviso.)
         settings.translator.online_notice_pending = true;
     }
     Ok(LoadOutcome {
@@ -461,21 +478,23 @@ mod tests {
 
     /// Archivos de la 0.1.x (sin `autoTranslate` ni el tamaño de la ventana del traductor): los campos
     /// nuevos toman su valor por defecto y el resto se conserva.
-    /// El convertidor (0.3) no existe en archivos anteriores: se usan sus valores por defecto. Un bloque
-    /// parcial completa lo que falta, sin OCR (no disponible) y con sobrescritura desactivada.
+    /// El convertidor (0.3) no existe en archivos anteriores: se usan sus valores por defecto (OCR activado
+    /// desde el esquema 3). Un bloque parcial completa lo que falta y con sobrescritura desactivada.
     #[test]
     fn converter_settings_default_when_missing_or_partial() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("settings.json");
-        std::fs::write(&p, r#"{"schemaVersion":2,"clipnotes":{"windowWidth":360}}"#).unwrap();
+        std::fs::write(&p, r#"{"schemaVersion":3,"clipnotes":{"windowWidth":360}}"#).unwrap();
         let out = load(&p).unwrap();
         assert_eq!(out.settings.converter, ConverterSettings::default());
         assert!(!out.settings.converter.overwrite);
-        assert!(!out.settings.converter.ocr_enabled);
+        assert!(out.settings.converter.ocr_enabled);
+        assert!(out.settings.converter.ocr_embedded_images);
 
+        // Una elección explícita del usuario (OCR desactivado) se respeta en el esquema actual.
         std::fs::write(
             &p,
-            r#"{"schemaVersion":2,"converter":{"recursive":true,"naming":"fullName","ocrEnabled":true}}"#,
+            r#"{"schemaVersion":3,"converter":{"recursive":true,"naming":"fullName","ocrEnabled":false}}"#,
         )
         .unwrap();
         let out = load(&p).unwrap();
@@ -484,18 +503,76 @@ mod tests {
         assert_eq!(c.naming, OutputNaming::FullName);
         assert!(!c.overwrite);
         assert_eq!(c.output_dir, None);
-        assert!(
-            c.ocr_enabled,
-            "el valor guardado se conserva; la UI lo muestra deshabilitado"
-        );
+        assert!(!c.ocr_enabled);
+        assert!(c.ocr_embedded_images, "campo ausente: valor por defecto");
 
         // Ida y vuelta: los nombres se escriben en camelCase y se leen igual.
         let (store, _) = SettingsStore::open(p.clone()).unwrap();
         store.save().unwrap();
         let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(back["converter"]["naming"], "fullName");
-        assert_eq!(back["converter"]["ocrEmbeddedImages"], false);
+        assert_eq!(back["converter"]["ocrEmbeddedImages"], true);
         assert_eq!(back["converter"]["outputDir"], serde_json::Value::Null);
+    }
+
+    /// Migración 2 → 3: el OCR pasa a activado (imágenes sueltas y embebidas), una sola vez, con copia
+    /// de seguridad. No dispara el aviso de cambio de motor de la migración 1 → 2.
+    #[test]
+    fn migration_2_to_3_enables_ocr_once_with_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        let original = r#"{"schemaVersion":2,"converter":{"recursive":true,"ocrEnabled":false},"translator":{"onlineEngine":"gtx"}}"#;
+        std::fs::write(&p, original).unwrap();
+        let (store, out) = SettingsStore::open(p.clone()).unwrap();
+        assert_eq!(out.migrated_from, Some(2));
+        let s = store.get();
+        assert_eq!(s.schema_version, 3);
+        assert!(s.converter.ocr_enabled);
+        assert!(s.converter.ocr_embedded_images);
+        assert!(s.converter.recursive, "el resto del bloque se conserva");
+        assert!(
+            !s.translator.online_notice_pending,
+            "la 2→3 no avisa de cambio de motor"
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("settings.json.v2.bak")).unwrap(),
+            original.as_bytes()
+        );
+
+        // Abrir de nuevo no vuelve a migrar: la elección posterior del usuario se mantiene.
+        store
+            .update(|s| {
+                s.converter.ocr_enabled = false;
+            })
+            .unwrap();
+        let (again, out) = SettingsStore::open(p.clone()).unwrap();
+        assert_eq!(out.migrated_from, None);
+        assert!(!again.get().converter.ocr_enabled);
+    }
+
+    /// Un archivo v1 pasa por 1→2 y 2→3 en una sola apertura: motor en línea a Google y OCR activado.
+    #[test]
+    fn migration_chain_from_v1_reaches_current_schema() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"schemaVersion":1,"translator":{"onlineEngine":"none"}}"#).unwrap();
+        let (store, out) = SettingsStore::open(p.clone()).unwrap();
+        assert_eq!(out.migrated_from, Some(1));
+        let s = store.get();
+        assert_eq!(s.schema_version, SCHEMA_VERSION);
+        assert_eq!(s.translator.online_engine, OnlineEngine::Gtx);
+        assert!(s.translator.online_notice_pending);
+        assert!(s.converter.ocr_enabled && s.converter.ocr_embedded_images);
+    }
+
+    #[test]
+    fn schema_is_3_and_new_installs_have_ocr_on() {
+        assert_eq!(SCHEMA_VERSION, 3);
+        let d = tempfile::tempdir().unwrap();
+        let (store, out) = SettingsStore::open(d.path().join("settings.json")).unwrap();
+        assert!(out.created);
+        assert!(store.get().converter.ocr_enabled);
+        assert!(store.get().converter.ocr_embedded_images);
     }
 
     /// Un archivo escrito antes del atajo del convertidor (sin `converter`) recibe `Ctrl+Alt+C`,
@@ -570,13 +647,13 @@ mod tests {
             std::fs::remove_file(d.path().join("settings.json.v1.bak")).unwrap();
         }
         // Ya migrado: el usuario que elige «solo offline» lo conserva al reabrir.
-        std::fs::write(&p, r#"{"schemaVersion":2,"translator":{"onlineEngine":"none"}}"#).unwrap();
+        std::fs::write(&p, r#"{"schemaVersion":3,"translator":{"onlineEngine":"none"}}"#).unwrap();
         let (store, out) = SettingsStore::open(p.clone()).unwrap();
         assert_eq!(out.migrated_from, None);
         assert_eq!(store.get().translator.online_engine, OnlineEngine::None);
         assert!(!store.get().translator.online_notice_pending);
         // Un valor desconocido escrito a mano se lee como gtx (nunca invalida el archivo).
-        std::fs::write(&p, r#"{"schemaVersion":2,"translator":{"onlineEngine":"deepl"}}"#).unwrap();
+        std::fs::write(&p, r#"{"schemaVersion":3,"translator":{"onlineEngine":"deepl"}}"#).unwrap();
         let out = load(&p).unwrap();
         assert_eq!(out.settings.translator.online_engine, OnlineEngine::Gtx);
     }
@@ -586,7 +663,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (store, out) = SettingsStore::open(d.path().join("settings.json")).unwrap();
         assert!(out.created);
-        assert_eq!(store.get().schema_version, 2);
+        assert_eq!(store.get().schema_version, SCHEMA_VERSION);
         assert_eq!(store.get().translator.online_engine, OnlineEngine::Gtx);
     }
 

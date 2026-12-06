@@ -2,14 +2,48 @@
 
 use ac_core::i18n::{Key, t};
 use ac_core::settings::UiLanguage;
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 
+use crate::hotkeys::{self, HotkeyAction};
 use crate::state::AppState;
 use crate::windows::{self, WindowKind};
 
 const TRAY_ID: &str = "main";
+
+/// Iconos de bandeja dedicados (16 y 32 px). El icono de la app (`icon.ico`) no se toca.
+const TRAY_ICON_16: &[u8] = include_bytes!("../icons/tray-16x16.png");
+const TRAY_ICON_32: &[u8] = include_bytes!("../icons/tray-32x32.png");
+
+/// Texto de acelerador para un ítem de menú, en el formato que acepta Tauri/muda (`Ctrl+Alt+N`).
+///
+/// Devuelve `None` si el atajo está vacío o no es válido: en ese caso el ítem se muestra sin
+/// acelerador. Reutiliza la normalización de [`hotkeys::normalize`], cuya salida canónica ya es
+/// el formato de muda (`Ctrl`, `Alt`, `Shift`, `Super`, tecla en mayúsculas o nombre de Code).
+pub fn menu_accelerator(raw: &str) -> Option<String> {
+    hotkeys::normalize(raw).ok().flatten()
+}
+
+/// Icono de bandeja según el DPI del monitor principal: 16 px hasta 125 %, 32 px por encima.
+/// Si la carga falla devuelve `None` y se usa el icono por defecto de la ventana.
+fn tray_icon(app: &AppHandle) -> Option<Image<'static>> {
+    let scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let bytes = if scale > 1.25 { TRAY_ICON_32 } else { TRAY_ICON_16 };
+    match Image::from_bytes(bytes) {
+        Ok(icon) => Some(icon),
+        Err(e) => {
+            tracing::warn!(error = %e, "no se pudo cargar el icono de bandeja; se usa el de la app");
+            None
+        }
+    }
+}
 
 mod ids {
     pub const CLIPNOTES: &str = "clipnotes";
@@ -22,20 +56,35 @@ mod ids {
 }
 
 fn build_menu(app: &AppHandle, lang: UiLanguage) -> tauri::Result<Menu<Wry>> {
-    let item = |id: &str, key: Key, enabled: bool| MenuItem::with_id(app, id, t(lang, key), enabled, None::<&str>);
+    // Atajos activos (los ajustes ya están guardados cuando se reconstruye el menú).
+    let hk = app.state::<AppState>().store.get().hotkeys;
+    let item = |id: &str, key: Key, enabled: bool, action: Option<HotkeyAction>| {
+        let accelerator = action.and_then(|a| menu_accelerator(a.get(&hk)));
+        MenuItem::with_id(app, id, t(lang, key), enabled, accelerator.as_deref())
+    };
     Menu::with_items(
         app,
         &[
-            &item(ids::CLIPNOTES, Key::TrayClipNotes, true)?,
-            &item(ids::TRANSLATOR, Key::TrayTranslator, true)?,
-            &item(ids::CONVERTER, Key::TrayConverter, true)?,
-            // Extractor de pantalla: fase 6.
-            &item(ids::SCREEN_OCR, Key::TrayScreenOcr, false)?,
+            &item(ids::CLIPNOTES, Key::TrayClipNotes, true, Some(HotkeyAction::ClipNotes))?,
+            &item(
+                ids::TRANSLATOR,
+                Key::TrayTranslator,
+                true,
+                Some(HotkeyAction::Translator),
+            )?,
+            &item(ids::CONVERTER, Key::TrayConverter, true, Some(HotkeyAction::Converter))?,
+            // Extractor de pantalla: fase 6 (el ítem se muestra deshabilitado con su atajo).
+            &item(
+                ids::SCREEN_OCR,
+                Key::TrayScreenOcr,
+                false,
+                Some(HotkeyAction::ScreenOcr),
+            )?,
             &PredefinedMenuItem::separator(app)?,
-            &item(ids::SETTINGS, Key::TraySettings, true)?,
-            &item(ids::ABOUT, Key::TrayAbout, true)?,
+            &item(ids::SETTINGS, Key::TraySettings, true, None)?,
+            &item(ids::ABOUT, Key::TrayAbout, true, None)?,
             &PredefinedMenuItem::separator(app)?,
-            &item(ids::QUIT, Key::TrayQuit, true)?,
+            &item(ids::QUIT, Key::TrayQuit, true, None)?,
         ],
     )
 }
@@ -79,18 +128,65 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(on_menu_event)
         .on_tray_icon_event(on_tray_event);
-    if let Some(icon) = app.default_window_icon() {
+    if let Some(icon) = tray_icon(app) {
+        builder = builder.icon(icon);
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
     builder.build(app)?;
     Ok(())
 }
 
-/// Reconstruye el menú con el idioma indicado.
+/// Reconstruye el menú con el idioma indicado y los atajos guardados en los ajustes.
+///
+/// Debe llamarse tras guardar un cambio de idioma o de atajos (ver `commands::save_settings`).
 pub fn rebuild(app: &AppHandle, lang: UiLanguage) -> tauri::Result<()> {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         tray.set_menu(Some(build_menu(app, lang)?))?;
         tray.set_tooltip(Some(t(lang, Key::TrayTooltip)))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_accelerator;
+
+    #[test]
+    fn accelerator_keeps_canonical_tauri_format() {
+        assert_eq!(menu_accelerator("Ctrl+Alt+N").as_deref(), Some("Ctrl+Alt+N"));
+        assert_eq!(
+            menu_accelerator("Ctrl+Alt+Shift+T").as_deref(),
+            Some("Ctrl+Alt+Shift+T")
+        );
+        assert_eq!(menu_accelerator("Ctrl+Alt+Escape").as_deref(), Some("Ctrl+Alt+Escape"));
+        assert_eq!(menu_accelerator("Alt+Numpad7").as_deref(), Some("Alt+Numpad7"));
+        assert_eq!(menu_accelerator("Ctrl+F24").as_deref(), Some("Ctrl+F24"));
+    }
+
+    #[test]
+    fn accelerator_is_normalized_from_free_text() {
+        assert_eq!(
+            menu_accelerator(" alt + control + keyc ").as_deref(),
+            Some("Ctrl+Alt+C")
+        );
+        assert_eq!(
+            menu_accelerator("Shift+Alt+Ctrl+t").as_deref(),
+            Some("Ctrl+Alt+Shift+T")
+        );
+        assert_eq!(menu_accelerator("win+shift+s").as_deref(), Some("Shift+Super+S"));
+        assert_eq!(menu_accelerator("ctrl+alt+arrowup").as_deref(), Some("Ctrl+Alt+Up"));
+    }
+
+    #[test]
+    fn empty_or_invalid_shortcut_has_no_accelerator() {
+        assert_eq!(menu_accelerator(""), None);
+        assert_eq!(menu_accelerator("   "), None);
+        // Sin modificador o solo Shift: no es un atajo válido.
+        assert_eq!(menu_accelerator("F9"), None);
+        assert_eq!(menu_accelerator("Shift+A"), None);
+        // Token vacío o tecla desconocida.
+        assert_eq!(menu_accelerator("Ctrl+"), None);
+        assert_eq!(menu_accelerator("Ctrl+Alt+Banana"), None);
+    }
 }

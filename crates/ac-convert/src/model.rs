@@ -15,8 +15,10 @@ pub enum Block {
     Table { rows: Vec<Vec<String>> },
     /// Bloque de código con lenguaje (json, xml).
     Code { lang: &'static str, text: String },
-    /// Imagen embebida: solo se registra su texto alternativo (el OCR llega en la fase 5).
+    /// Imagen embebida: solo se registra su texto alternativo (sin OCR o sin texto reconocido).
     Image { alt: String },
+    /// Imagen embebida con texto reconocido por OCR. `alt` puede estar vacío.
+    ImageText { alt: String, text: String },
     /// Salto de página.
     PageBreak,
 }

@@ -1,4 +1,4 @@
-//! ac-convert: convierte documentos con texto nativo a Markdown (GFM), sin red y sin OCR.
+//! ac-convert: convierte documentos a Markdown (GFM), sin red. El OCR es opcional y lo inyecta el llamante.
 //!
 //! Flujo: un lector por formato produce un [`Doc`] intermedio; [`render_markdown`] lo convierte
 //! de forma determinista (mismo archivo, mismos bytes). Cada conversión devuelve un
@@ -43,6 +43,31 @@ pub trait PdfTextSource {
     fn page_count(&self) -> Result<u32, ConvertError>;
     /// Texto de la página `index` (base 0).
     fn page_text(&self, index: u32) -> Result<String, ConvertError>;
+    /// Área y área de imágenes de la página `index` (base 0). Por defecto, desconocida (cero).
+    fn page_geometry(&self, _index: u32) -> Result<PageGeometry, ConvertError> {
+        Ok(PageGeometry::default())
+    }
+    /// Texto de la página `index` (base 0) reconocido con OCR. Por defecto no hay OCR.
+    fn page_ocr_text(&self, _index: u32) -> Result<String, ConvertError> {
+        Err(ConvertError::OcrUnavailable)
+    }
+}
+
+/// Geometría de una página PDF: área total y área cubierta por imágenes embebidas (en pt²).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PageGeometry {
+    pub area_pt2: f32,
+    pub image_area_pt2: f32,
+}
+
+/// Motor OCR que la app inyecta. Las llamadas son bloqueantes; el llamante decide el hilo.
+/// Imágenes sueltas y embebidas se pasan como bytes del fichero de imagen (PNG, JPEG, BMP, TIFF, WEBP, GIF).
+pub trait OcrSource {
+    /// Número de fotogramas de la imagen (páginas de un TIFF; 1 en el resto de formatos).
+    fn image_frames(&self, image: &[u8]) -> Result<u32, ConvertError>;
+    /// Texto del fotograma `frame` (base 0). Con `embedded = true` se aplica la política de tamaño mínimo y
+    /// se devuelve `Ok(None)` si la imagen se omite. Con `embedded = false` siempre se reconoce.
+    fn image_text(&self, image: &[u8], frame: u32, embedded: bool) -> Result<Option<String>, ConvertError>;
 }
 
 /// Opciones de una conversión.
@@ -51,6 +76,11 @@ pub struct ConvertOptions<'a> {
     pub limits: Limits,
     /// Necesario solo para PDF. Sin fuente, un PDF devuelve `Unsupported("pdf")`.
     pub pdf: Option<&'a dyn PdfTextSource>,
+    /// Motor OCR. `None` desactiva el OCR: las imágenes sueltas devuelven `OcrUnavailable` y las páginas
+    /// escaneadas quedan en `pages_without_text`.
+    pub ocr: Option<&'a dyn OcrSource>,
+    /// Aplica OCR a las imágenes embebidas de DOCX, PPTX, XLSX/ODS (solo si `ocr` es `Some`).
+    pub ocr_embedded: bool,
 }
 
 /// Informe de una conversión.
@@ -63,8 +93,14 @@ pub struct FileReport {
     pub empty_output: bool,
     /// Imágenes embebidas encontradas (media de DOCX/PPTX/XLSX/ODS o imágenes de correo).
     pub images_found: u32,
-    /// Páginas PDF sin texto nativo, numeradas desde 1. Candidatas a OCR (fase 5).
+    /// Páginas PDF que quedan sin texto (sin capa nativa y sin OCR, o con OCR vacío o fallido), numeradas desde 1.
     pub pages_without_text: Vec<u32>,
+    /// Páginas (PDF, numeradas desde 1) cuyo texto sale de OCR, no de la capa nativa.
+    pub ocr_pages: Vec<u32>,
+    /// Imágenes o fotogramas reconocidos con OCR (embebidos y sueltos).
+    pub ocr_images: u32,
+    /// Imágenes embebidas que la política de tamaño omitió.
+    pub images_skipped: u32,
 }
 
 /// Resultado de una conversión correcta.
@@ -105,11 +141,12 @@ pub fn convert_file(
         return Err(ConvertError::TooLarge);
     }
 
-    let mut ctx = Ctx::new(opts.limits, opts.pdf, cancel);
+    let mut ctx = Ctx::new(opts.limits, opts.pdf, opts.ocr, opts.ocr_embedded, cancel);
     // Red de seguridad: una biblioteca de terceros que entre en pánico con datos hostiles no
     // debe tumbar al proceso que llama.
     let doc = catch_unwind(AssertUnwindSafe(|| reader.read(path, &mut ctx)))
         .unwrap_or_else(|_| Err(ConvertError::Corrupt("error interno al leer".to_owned())))?;
+    ctx.close_images();
     let markdown = render_markdown(&doc);
     ctx.report.empty_output = markdown.trim().is_empty();
     Ok(ConvertedFile {

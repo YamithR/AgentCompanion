@@ -3,7 +3,7 @@
   // - Las rutas llegan por arrastrar y soltar (Tauri), por los botones de elegir (diálogo nativo) o por
   //   la ventana de Configuración. El backend valida todo; aquí solo se muestra.
   // - Cada archivo tiene una fila que se actualiza con `converter-progress` (clave: trabajo + índice).
-  // - El OCR está deshabilitado en esta versión: la casilla se muestra desactivada con la nota de versión.
+  // - El OCR depende de `info.ocrAvailable`: sin motor o modelos el interruptor queda desactivado con una pista.
   import { onMount } from 'svelte';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { type UnlistenFn } from '@tauri-apps/api/event';
@@ -78,6 +78,14 @@
   let overwrite = $state(false);
   let naming = $state<OutputNaming>('stemThenFullName');
   let outputDir = $state<string | null>(null);
+  let ocrEnabled = $state(false);
+  let ocrEmbedded = $state(false);
+  /** Motor OCR listo (ejecutable del worker y modelos). Sin info aún, se trata como no disponible. */
+  const ocrAvailable = $derived(info?.ocrAvailable ?? false);
+  /** OCR efectivo para los trabajos: activo en ajustes y disponible. */
+  const ocrOn = $derived(ocrEnabled && ocrAvailable);
+  /** Interruptor de imágenes embebidas: activo solo si el ajuste está activo y el motor disponible. */
+  const ocrEmbeddedOn = $derived(ocrEmbedded && ocrAvailable);
   let dragging = $state(false);
   let error = $state<string | null>(null);
   let preview = $state<{ file: string; text: string; truncated: boolean; size: number } | null>(null);
@@ -132,7 +140,9 @@
       case 'corrupt':
         return t('converter.error.corrupt', { detail: e.detail });
       case 'limit':
-        return t('converter.error.limit');
+        return e.detail === 'pdfBytes' ? t('converter.error.pdfBytes') : t('converter.error.limit');
+      case 'ocrUnavailable':
+        return t('converter.error.ocrUnavailable');
       case 'encrypted':
         return t('converter.error.encrypted');
       case 'cancelled':
@@ -157,6 +167,50 @@
     return parts.join(' ');
   }
 
+  /** Avisos sin valor (`nombre`), tal como los emite `ac-convert` (`ctx.warn`). */
+  const SIMPLE_WARNINGS: Record<string, MessageKey> = {
+    encodingLossy: 'converter.warning.encodingLossy',
+    ocrUnavailable: 'converter.warning.ocrUnavailable',
+    emlHtmlFailed: 'converter.warning.emlHtmlFailed',
+    emlNoBody: 'converter.warning.emlNoBody',
+    epubMissingItem: 'converter.warning.epubMissingItem',
+    epubUnsafePath: 'converter.warning.epubUnsafePath',
+    epubChapterFailed: 'converter.warning.epubChapterFailed',
+    duplicateKeys: 'converter.warning.duplicateKeys',
+    outputTruncated: 'converter.warning.outputTruncated',
+    pptTruncated: 'converter.warning.pptTruncated',
+    msgUnreadable: 'converter.warning.msgUnreadable',
+    msgBodyRtfOnly: 'converter.warning.msgBodyRtfOnly',
+    msgHtmlFailed: 'converter.warning.msgHtmlFailed',
+    msgStreamTruncated: 'converter.warning.msgStreamTruncated',
+    msgAttachmentDepth: 'converter.warning.msgAttachmentDepth',
+    msgAttachmentUnreadable: 'converter.warning.msgAttachmentUnreadable',
+  };
+
+  /** Texto de un código de aviso `nombre` o `nombre:valor` (los desconocidos se muestran tal cual). */
+  function warningText(code: string): string {
+    const i = code.indexOf(':');
+    const name = i < 0 ? code : code.slice(0, i);
+    const value = i < 0 ? '' : code.slice(i + 1);
+    if (Object.hasOwn(SIMPLE_WARNINGS, name)) return t(SIMPLE_WARNINGS[name]);
+    switch (name) {
+      case 'ocrPageError':
+        return t('converter.warning.ocrPageError', { n: value });
+      case 'ocrImageError':
+        return t('converter.warning.ocrImageError', { n: value });
+      case 'ocrPageFallback':
+        return t('converter.warning.ocrPageFallback', { n: value });
+      case 'imagesSkipped':
+        return t('converter.warning.imagesSkipped', { n: value });
+      case 'pdfPageError':
+        return t('converter.warning.pdfPageError', { n: value });
+      case 'sheetUnreadable':
+        return t('converter.warning.sheetUnreadable', { sheet: value });
+      default:
+        return t('converter.warning.unknown', { code });
+    }
+  }
+
   function chipsOf(report: ConvertReport | null): { label: string; title?: string; warn: boolean }[] {
     if (!report) return [];
     const out: { label: string; title?: string; warn: boolean }[] = [];
@@ -164,8 +218,18 @@
     if (report.pagesWithoutText.length > 0)
       out.push({ label: t('converter.chip.pagesNoText', { pages: report.pagesWithoutText.join(', ') }), warn: true });
     if (report.warnings.length > 0)
-      out.push({ label: t('converter.chip.warnings', { n: report.warnings.length }), title: report.warnings.join('\n'), warn: true });
+      out.push({
+        label: t('converter.chip.warnings', { n: report.warnings.length }),
+        title: report.warnings.map(warningText).join('\n'),
+        warn: true,
+      });
     if (report.imagesFound > 0) out.push({ label: t('converter.chip.images', { n: report.imagesFound }), warn: false });
+    const ocrPages = report.ocrPages.length;
+    if (ocrPages + report.ocrImages + report.imagesSkipped > 0)
+      out.push({
+        label: t('converter.ocrSummary', { pages: ocrPages, images: report.ocrImages, skipped: report.imagesSkipped }),
+        warn: false,
+      });
     return out;
   }
 
@@ -197,7 +261,14 @@
     if (paths.length === 0) return;
     error = null;
     try {
-      const out = await converter.start(paths, { recursive, overwrite, outputDir, naming });
+      const out = await converter.start(paths, {
+        recursive,
+        overwrite,
+        outputDir,
+        naming,
+        ocrEnabled: ocrOn,
+        ocrEmbeddedImages: ocrEmbedded,
+      });
       if (out.status === 'needsConfirmation') {
         openRisk({
           pending: out.pending,
@@ -363,6 +434,14 @@
         error = startErrorText(e);
         console.error(e);
       });
+    // Los ajustes de OCR se leen aparte: si `state()` falla, el interruptor sigue reflejando el ajuste guardado.
+    api
+      .getSettings()
+      .then((s) => {
+        ocrEnabled = s.converter.ocrEnabled;
+        ocrEmbedded = s.converter.ocrEmbeddedImages;
+      })
+      .catch((e) => console.error(e));
     unlisten.push(onConvertProgress(upsert));
     unlisten.push(
       onConvertJobNotice((n) => {
@@ -428,12 +507,24 @@
           <option value="fullName">{t('settings.converter.naming.full')}</option>
         </select>
       </label>
-      <label class="opt disabled" title={t('converter.ocrSoon')}>
-        <input type="checkbox" disabled />
+      <div class="opt">
         <span>{t('converter.ocr')}</span>
-        <span class="faint small">{t('converter.ocrSoon')}</span>
-      </label>
+        <Toggle bind:checked={() => ocrOn, (v) => (ocrEnabled = v)} label={t('converter.ocr')} disabled={!ocrAvailable} />
+      </div>
+      {#if ocrOn}
+        <div class="opt">
+          <span>{t('settings.converter.ocrImages')}</span>
+          <Toggle
+            bind:checked={() => ocrEmbeddedOn, (v) => (ocrEmbedded = v)}
+            label={t('settings.converter.ocrImages')}
+            disabled={!ocrAvailable}
+          />
+        </div>
+      {/if}
     </section>
+    {#if info && !info.ocrAvailable}
+      <p class="faint small hint">{t('converter.ocrUnavailable')}</p>
+    {/if}
 
     <section class="outrow">
       <span class="faint">{t('converter.outputFolder')}</span>
@@ -714,8 +805,8 @@
     gap: 8px;
     font-size: 13px;
   }
-  .opt.disabled {
-    opacity: 0.6;
+  .hint {
+    margin: 0;
   }
   .outrow {
     display: flex;

@@ -19,6 +19,7 @@ htmd.workspace = true
 calamine.workspace = true
 mail-parser.workspace = true
 cfb.workspace = true
+ac-ocr = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true

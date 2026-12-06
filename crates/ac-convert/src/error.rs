@@ -27,6 +27,9 @@ pub enum ConvertError {
     /// Cancelado por el llamante.
     #[error("cancelado")]
     Cancelled,
+    /// Hace falta OCR (imagen suelta o página escaneada) y no hay motor disponible o está desactivado.
+    #[error("OCR no disponible")]
+    OcrUnavailable,
 }
 
 impl From<std::io::Error> for ConvertError {

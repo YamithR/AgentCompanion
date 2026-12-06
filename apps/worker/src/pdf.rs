@@ -67,6 +67,29 @@ pub fn check_text_lines(lines_so_far: usize) -> Result<(), LimitExceeded> {
     Ok(())
 }
 
+/// Tamaño en píxeles de una página de `w_pt` x `h_pt` puntos rasterizada a `dpi` (redondeo hacia arriba).
+/// Se multiplica antes de dividir para que 612 pt a 300 dpi dé exactamente 2550 px.
+pub fn render_size_px(w_pt: f32, h_pt: f32, dpi: f32) -> (u64, u64) {
+    let px = |pt: f32| (f64::from(pt) * f64::from(dpi) / 72.0).ceil() as u64;
+    (px(w_pt), px(h_pt))
+}
+
+/// Píxeles de una página rasterizada frente a `imaging::MAX_DECODED_PIXELS` (`limit_pixels`). Se usa antes
+/// de rasterizar (con el tamaño calculado) y antes de convertir el bitmap de pdfium a imagen.
+pub fn check_render_pixels(width: u64, height: u64) -> Result<(), LimitExceeded> {
+    let px = width.saturating_mul(height);
+    if px > crate::imaging::MAX_DECODED_PIXELS {
+        return Err(LimitExceeded {
+            code: "limit_pixels",
+            message: format!(
+                "la página se rasterizaría a {width}x{height} píxeles; el máximo es {}",
+                crate::imaging::MAX_DECODED_PIXELS
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub struct PdfEngine {
     pdfium: Pdfium,
 }
@@ -76,7 +99,44 @@ pub struct PdfPageText {
     pub index: i32,
     pub width_pt: f32,
     pub height_pt: f32,
+    /// Suma de áreas (pt²) de los objetos imagen de la página, acotada a la caja de página.
+    pub image_area_pt2: f32,
     pub text: String,
+}
+
+/// Área (pt²) de un rectángulo `[left, bottom, right, top]` recortado a la caja de página `[0, 0, w, h]`.
+pub fn clipped_area(rect: [f32; 4], page_w: f32, page_h: f32) -> f32 {
+    // `f32::max` ignora NaN: un valor no finito se descarta antes de recortar.
+    if !rect.iter().chain([&page_w, &page_h]).all(|v| v.is_finite()) {
+        return 0.0;
+    }
+    let [l, b, r, t] = rect;
+    let w = (r.min(page_w) - l.max(0.0)).max(0.0);
+    let h = (t.min(page_h) - b.max(0.0)).max(0.0);
+    w * h
+}
+
+/// Área de imágenes de una página: suma de las áreas recortadas de cada objeto imagen, acotada al área de
+/// la página. Los objetos solapados suman dos veces antes de acotar, como indica el contrato.
+pub fn image_area_total(rects: &[[f32; 4]], page_w: f32, page_h: f32) -> f32 {
+    let sum: f32 = rects.iter().map(|r| clipped_area(*r, page_w, page_h)).sum();
+    sum.min(page_w.max(0.0) * page_h.max(0.0))
+}
+
+/// Área de imágenes de una página de pdfium. Solo cuenta objetos imagen de primer nivel; las imágenes
+/// dentro de formularios (XObject Form) no se recorren.
+fn page_image_area(page: &PdfPage<'_>) -> f32 {
+    let rects: Vec<[f32; 4]> = page
+        .objects()
+        .iter()
+        .filter(|o| o.as_image_object().is_some())
+        .filter_map(|o| o.bounds().ok())
+        .map(|q| {
+            let r = q.to_rect();
+            [r.left().value, r.bottom().value, r.right().value, r.top().value]
+        })
+        .collect();
+    image_area_total(&rects, page.width().value, page.height().value)
 }
 
 impl PdfEngine {
@@ -122,20 +182,33 @@ impl PdfEngine {
                 index: i,
                 width_pt: page.width().value,
                 height_pt: page.height().value,
+                image_area_pt2: page_image_area(&page),
                 text,
             });
         }
         Ok(out)
     }
 
-    /// Rasteriza una página a `dpi` (300 para OCR).
+    /// Número de páginas del documento (sin el límite de `extract_text`).
+    pub fn page_count(&self, path: &Path) -> Result<u32> {
+        let doc = self.open(path)?;
+        Ok(u32::try_from(doc.pages().len()).unwrap_or(u32::MAX))
+    }
+
+    /// Rasteriza una página a `dpi` (300 para OCR). Falla con `limit_pixels` sin rasterizar si la página a
+    /// ese dpi supera el tope de píxeles, y vuelve a comprobar el bitmap antes de convertirlo.
     pub fn render_page(&self, path: &Path, index: i32, dpi: f32) -> Result<DynamicImage> {
         let doc = self.open(path)?;
         let page = doc.pages().get(index).map_err(|e| anyhow!("página {index}: {e}"))?;
+        let (w_px, h_px) = render_size_px(page.width().value, page.height().value, dpi);
+        check_render_pixels(w_px, h_px)?;
         let cfg = PdfRenderConfig::new().scale_page_by_factor(dpi / 72.0);
         let bmp = page
             .render_with_config(&cfg)
             .map_err(|e| anyhow!("render página {index}: {e}"))?;
+        let bw = u64::try_from(bmp.width()).unwrap_or(u64::MAX);
+        let bh = u64::try_from(bmp.height()).unwrap_or(u64::MAX);
+        check_render_pixels(bw, bh)?;
         bmp.as_image().map_err(|e| anyhow!("bitmap -> imagen: {e}"))
     }
 
@@ -207,6 +280,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn render_size_is_exact_for_common_pages() {
+        assert_eq!(render_size_px(612.0, 792.0, 300.0), (2550, 3300));
+        assert_eq!(render_size_px(612.0, 792.0, 72.0), (612, 792));
+    }
+
+    #[test]
+    fn render_pixel_cap_is_inclusive_and_typed() {
+        assert!(check_render_pixels(10_000, 15_000).is_ok());
+        let e = check_render_pixels(10_000, 15_001).unwrap_err();
+        assert_eq!(e.code, "limit_pixels");
+        assert!(check_render_pixels(u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
     fn page_cap_is_inclusive_and_typed() {
         assert!(check_page_count(MAX_PAGES_PER_REQUEST).is_ok());
         let e = check_page_count(MAX_PAGES_PER_REQUEST + 1).unwrap_err();
@@ -233,6 +320,29 @@ mod tests {
         let err: anyhow::Error = check_page_count(u32::MAX).unwrap_err().into();
         let l = err.downcast_ref::<LimitExceeded>().expect("tipo recuperable");
         assert_eq!(l.code, "limit_pages");
+    }
+
+    #[test]
+    fn clipped_area_stays_inside_the_page() {
+        // Dentro de la página: 100 x 50.
+        assert_eq!(clipped_area([10.0, 10.0, 110.0, 60.0], 612.0, 792.0), 5000.0);
+        // Se sale por la derecha y por abajo: solo cuenta la parte visible.
+        assert_eq!(clipped_area([600.0, -10.0, 700.0, 10.0], 612.0, 792.0), 12.0 * 10.0);
+        // Fuera de la página o invertido: cero.
+        assert_eq!(clipped_area([700.0, 0.0, 800.0, 10.0], 612.0, 792.0), 0.0);
+        assert_eq!(clipped_area([10.0, 10.0, 5.0, 5.0], 612.0, 792.0), 0.0);
+        assert_eq!(clipped_area([f32::NAN, 0.0, 1.0, 1.0], 612.0, 792.0), 0.0);
+    }
+
+    #[test]
+    fn image_area_total_is_capped_to_the_page() {
+        let page = (100.0_f32, 100.0_f32);
+        assert_eq!(image_area_total(&[], page.0, page.1), 0.0);
+        assert_eq!(image_area_total(&[[0.0, 0.0, 50.0, 50.0]], page.0, page.1), 2500.0);
+        // Dos imágenes que cubren la página entera suman 20 000, pero el total se acota a 10 000.
+        let full = [0.0, 0.0, 100.0, 100.0];
+        assert_eq!(image_area_total(&[full, full], page.0, page.1), 10_000.0);
+        assert_eq!(image_area_total(&[full], 0.0, 0.0), 0.0);
     }
 
     fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

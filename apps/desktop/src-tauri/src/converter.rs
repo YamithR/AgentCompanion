@@ -1,5 +1,5 @@
-//! Convertidor a Markdown en la bandeja: cola de archivos, escritura atómica y fuente de texto de PDF
-//! a través del worker `ocr` (`pdf_text`, sin OCR en esta versión).
+//! Convertidor a Markdown en la bandeja: cola de archivos, escritura atómica, fuente de texto de PDF y OCR
+//! a través del worker `ocr` (`pdf_text`, `pdf_ocr_page`, `image_info`, `ocr_image`).
 //!
 //! - **Trabajo**: `converter_start` devuelve un id de trabajo al instante y ejecuta la cola en un hilo de
 //!   bloqueo. Cada archivo emite `converter-progress` (`queued|running|done|failed|skipped`) y al final
@@ -10,8 +10,12 @@
 //! - **Salida**: `ac_core::fsx::write_atomic`. Sin `overwrite` nunca se reemplaza un archivo existente (ni
 //!   un enlace roto); los nombres reservados en el lote cuentan como existentes. Por defecto junto al
 //!   original, o la carpeta de `settings.converter.outputDir`, o la elegida en la ventana.
-//! - **PDF**: [`WorkerPdfSource`] pide el texto de todas las páginas una vez (`pdf_text`) y lo cachea para
-//!   el trabajo. Si el worker no está disponible, ese archivo falla con `Io("pdf-worker: …")`.
+//! - **PDF**: [`WorkerPdfSource`] pide el texto y la geometría de todas las páginas una vez (`pdf_text`) y lo
+//!   cachea para el trabajo. Si el worker no está disponible, ese archivo falla con `Io("pdf-worker: …")`.
+//!   Las páginas sin texto nativo se reconocen con `pdf_ocr_page` (dpi 300).
+//! - **OCR**: [`WorkerOcr`] implementa `ac_convert::OcrSource` para imágenes sueltas y embebidas. Cada imagen
+//!   se escribe en un temporal bajo `%LOCALAPPDATA%\AgentCompanion\tmp` que se borra siempre. Activo si
+//!   `converter.ocrEnabled` y el worker existe; las embebidas siguen `converter.ocrEmbeddedImages`.
 //! - **Vista previa**: solo se leen archivos de salida producidos por esta sesión, con tope de tamaño.
 
 use std::collections::{HashMap, HashSet};
@@ -21,7 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use ac_convert::{ConvertError, ConvertOptions, FileReport, Limits, PdfTextSource, convert_file, output_name};
+use ac_convert::{
+    ConvertError, ConvertOptions, FileReport, Limits, OcrSource, PageGeometry, PdfTextSource, convert_file, output_name,
+};
 use ac_core::fsx::{write_atomic, write_new};
 use ac_core::settings::{ConverterSettings, OutputNaming};
 use ac_workerhost::{WorkerError, WorkerHandle, WorkerStatus};
@@ -61,10 +67,25 @@ const MAX_PATHS_PER_START: usize = 10_000;
 const MAX_PATH_CHARS: usize = 4_096;
 /// Espera máxima de la extracción de texto de un PDF en el worker.
 const PDF_TIMEOUT: Duration = Duration::from_secs(120);
+/// Espera máxima del OCR de una página PDF (rasterizado a [`OCR_DPI`] + reconocimiento). Contrato C2.
+const OCR_PAGE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Espera máxima de `image_info` y de `ocr_image` para una imagen. Contrato C2.
+const OCR_IMAGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Resolución del rasterizado de páginas escaneadas para OCR.
+const OCR_DPI: u32 = 300;
+/// Modelo de detección que debe existir en `resources\models\ocr` para que el OCR esté disponible.
+const OCR_DET_MODEL: &str = "pp-ocrv6_small_det.onnx";
 /// Tope de la vista previa de un Markdown (bytes).
 const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
 /// Máximos de salidas que recuerda la sesión (vista previa y «abrir carpeta»).
 const MAX_REMEMBERED_OUTPUTS: usize = 10_000;
+/// Bytes de imagen que se escriben en temporales por documento (suma de escrituras, sin contar aciertos
+/// de caché). Por encima se devuelve `Limit("ocrBytes")`.
+const MAX_OCR_BYTES_PER_DOC: u64 = 512 * 1024 * 1024;
+/// Detalle fijo (no traducido) de `Corrupt` cuando el worker rechaza una imagen.
+const DETAIL_IMAGE_UNSUPPORTED: &str = "imagen no admitida por OCR";
+/// Detalle fijo (no traducido) de `Corrupt` cuando el worker no puede leer un PDF.
+const DETAIL_PDF_UNREADABLE: &str = "pdf no admitido por el lector de texto";
 
 /// Opciones de un trabajo tal como llegan de la UI (camelCase).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -74,6 +95,10 @@ pub struct StartOptions {
     pub overwrite: bool,
     pub output_dir: Option<String>,
     pub naming: Option<OutputNaming>,
+    /// OCR de este trabajo (interruptor de la ventana). `None` usa `converter.ocrEnabled`.
+    pub ocr_enabled: Option<bool>,
+    /// OCR de imágenes embebidas de este trabajo. `None` usa `converter.ocrEmbeddedImages`.
+    pub ocr_embedded_images: Option<bool>,
 }
 
 /// Opciones ya resueltas contra la configuración guardada.
@@ -83,6 +108,10 @@ pub struct Plan {
     pub naming: OutputNaming,
     pub overwrite: bool,
     pub recursive: bool,
+    /// OCR activo para el trabajo (la comprobación del worker se hace al arrancar).
+    pub ocr: bool,
+    /// Imágenes embebidas con OCR para el trabajo.
+    pub ocr_embedded: bool,
 }
 
 /// Inicio pendiente de confirmación: la expansión ya hecha y el token que exige `converter_start_confirmed`.
@@ -133,6 +162,11 @@ impl ConverterState {
 pub fn init(app: &AppHandle) {
     let spec = offline::ocr_worker_spec(crate::system::resource_dir(app));
     tracing::info!(exe = %spec.exe.display(), "worker ocr (texto de PDF) configurado");
+    // Temporales huérfanos de ejecuciones anteriores (otro pid): se borran al arrancar.
+    let removed = sweep_stale_temps(&app.state::<AppState>().paths.temp_dir(), std::process::id());
+    if removed > 0 {
+        tracing::info!(removed, "temporales OCR huérfanos borrados");
+    }
     app.manage(ConverterState::new(WorkerHandle::new(spec)));
 }
 
@@ -219,6 +253,8 @@ pub fn resolve_plan(settings: &ConverterSettings, opts: &StartOptions) -> Result
         naming: opts.naming.unwrap_or(settings.naming),
         overwrite: opts.overwrite,
         recursive: opts.recursive,
+        ocr: opts.ocr_enabled.unwrap_or(settings.ocr_enabled),
+        ocr_embedded: opts.ocr_embedded_images.unwrap_or(settings.ocr_embedded_images),
     })
 }
 
@@ -484,7 +520,14 @@ pub struct WorkerPdfSource {
     worker: WorkerHandle,
     path: PathBuf,
     cancel: CancellationToken,
-    pages: OnceLock<Result<Vec<String>, ConvertError>>,
+    pages: OnceLock<Result<Vec<PdfPage>, ConvertError>>,
+}
+
+/// Página de `pdf_text`: texto nativo y geometría (área de la página e imágenes embebidas, en pt²).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PdfPage {
+    pub text: String,
+    pub geometry: PageGeometry,
 }
 
 impl WorkerPdfSource {
@@ -497,11 +540,11 @@ impl WorkerPdfSource {
         }
     }
 
-    fn pages(&self) -> Result<&Vec<String>, ConvertError> {
+    fn pages(&self) -> Result<&Vec<PdfPage>, ConvertError> {
         self.pages.get_or_init(|| self.load()).as_ref().map_err(Clone::clone)
     }
 
-    fn load(&self) -> Result<Vec<String>, ConvertError> {
+    fn load(&self) -> Result<Vec<PdfPage>, ConvertError> {
         let cmd = json!({"cmd": "pdf_text", "path": self.path.display().to_string()});
         let cancelled = self.cancel.clone().cancelled_owned();
         let reply = tauri::async_runtime::block_on(self.worker.request_until(cmd, PDF_TIMEOUT, cancelled));
@@ -512,7 +555,8 @@ impl WorkerPdfSource {
             Err(e) if e.remote_code() == Some("limit_pages") => Err(ConvertError::Limit("pdfPages".into())),
             Err(e) if e.remote_code() == Some("limit_lines") => Err(ConvertError::Limit("pdfLines".into())),
             Err(e) if e.remote_code() == Some("limit_bytes") => Err(ConvertError::Limit("pdfBytes".into())),
-            Err(e) if e.remote_code() == Some("bad_input") => Err(ConvertError::Corrupt(format!("pdf: {e}"))),
+            // Sin mensaje crudo del worker: la UI solo recibe un detalle fijo.
+            Err(e) if e.remote_code() == Some("bad_input") => Err(ConvertError::Corrupt(DETAIL_PDF_UNREADABLE.into())),
             Err(e) => Err(ConvertError::Io(format!("pdf-worker: {e}"))),
         }
     }
@@ -524,22 +568,51 @@ impl PdfTextSource for WorkerPdfSource {
     }
 
     fn page_text(&self, index: u32) -> Result<String, ConvertError> {
+        self.page(index).map(|p| p.text.clone())
+    }
+
+    fn page_geometry(&self, index: u32) -> Result<PageGeometry, ConvertError> {
+        self.page(index).map(|p| p.geometry)
+    }
+
+    fn page_ocr_text(&self, index: u32) -> Result<String, ConvertError> {
+        let cmd =
+            json!({"cmd": "pdf_ocr_page", "path": self.path.display().to_string(), "page": index, "dpi": OCR_DPI});
+        let cancelled = self.cancel.clone().cancelled_owned();
+        let reply = tauri::async_runtime::block_on(self.worker.request_until(cmd, OCR_PAGE_TIMEOUT, cancelled));
+        match reply {
+            Ok(v) => parse_ocr_text(&v),
+            Err(e) => Err(map_ocr_error(e)),
+        }
+    }
+}
+
+impl WorkerPdfSource {
+    fn page(&self, index: u32) -> Result<&PdfPage, ConvertError> {
         self.pages()?
             .get(index as usize)
-            .cloned()
             .ok_or_else(|| ConvertError::Corrupt(format!("pdf: página {} inexistente", index + 1)))
     }
 }
 
-/// `{"pages": [{"index": n, "text": "…"}]}` → textos indexados desde 0. Acota el texto total.
-pub fn parse_pages(v: &Value) -> Result<Vec<String>, ConvertError> {
+/// Número no negativo y finito de un campo opcional (ausente o inválido → 0, «desconocido»).
+fn non_negative(v: &Value, key: &str) -> f32 {
+    v.get(key)
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .map_or(0.0, |x| x as f32)
+}
+
+/// `{"pages": [{"index": n, "width_pt", "height_pt", "image_area_pt2", "text"}]}` → páginas indexadas desde 0.
+/// Acota el texto total. Los campos de geometría son opcionales (0 si faltan).
+pub fn parse_pages(v: &Value) -> Result<Vec<PdfPage>, ConvertError> {
     let arr = v
         .get("pages")
         .and_then(Value::as_array)
         .ok_or_else(|| ConvertError::Io("pdf-worker: respuesta sin 'pages'".into()))?;
     let max_bytes = Limits::default().max_uncompressed_bytes;
     let mut total = 0u64;
-    let mut slots: Vec<Option<String>> = Vec::with_capacity(arr.len());
+    let mut slots: Vec<Option<PdfPage>> = Vec::with_capacity(arr.len());
     for page in arr {
         let index = page
             .get("index")
@@ -560,9 +633,257 @@ pub fn parse_pages(v: &Value) -> Result<Vec<String>, ConvertError> {
         if slots.len() <= index {
             slots.resize(index + 1, None);
         }
-        slots[index] = Some(text.to_owned());
+        let width = non_negative(page, "width_pt");
+        let height = non_negative(page, "height_pt");
+        slots[index] = Some(PdfPage {
+            text: text.to_owned(),
+            geometry: PageGeometry {
+                area_pt2: width * height,
+                image_area_pt2: non_negative(page, "image_area_pt2"),
+            },
+        });
     }
     Ok(slots.into_iter().map(Option::unwrap_or_default).collect())
+}
+
+/// `{"text": "…"}` de `pdf_ocr_page`. Acota el texto como el resto del worker.
+pub fn parse_ocr_text(v: &Value) -> Result<String, ConvertError> {
+    let text = v
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ConvertError::Io("ocr-worker: respuesta sin 'text'".into()))?;
+    if text.len() as u64 > Limits::default().max_uncompressed_bytes {
+        return Err(ConvertError::Limit("uncompressedBytes".into()));
+    }
+    Ok(text.to_owned())
+}
+
+/// Traduce un error de una petición OCR al worker. `ocr_unavailable` es el único que la UI trata aparte.
+pub fn map_ocr_error(e: WorkerError) -> ConvertError {
+    match e {
+        WorkerError::Cancelled => ConvertError::Cancelled,
+        _ => match e.remote_code() {
+            Some("ocr_unavailable") => ConvertError::OcrUnavailable,
+            Some("limit_pages") => ConvertError::Limit("pdfPages".into()),
+            Some("limit_lines") => ConvertError::Limit("ocrLines".into()),
+            Some("limit_bytes") => ConvertError::Limit("ocrBytes".into()),
+            Some("limit_pixels") => ConvertError::Limit("ocrPixels".into()),
+            Some("frame_out_of_range") => ConvertError::Corrupt("ocr: fotograma fuera de rango".into()),
+            // Sin mensaje crudo del worker: la UI solo recibe un detalle fijo.
+            Some("bad_input") => ConvertError::Corrupt(DETAIL_IMAGE_UNSUPPORTED.into()),
+            // Resto de códigos o fallos del proceso: el detalle crudo va al log, no a la UI.
+            _ => {
+                tracing::warn!(error = %e, "fallo del worker ocr");
+                ConvertError::Io("ocr-worker".into())
+            }
+        },
+    }
+}
+
+/// `{"frames": n, …}` de `image_info`.
+pub fn parse_image_frames(v: &Value) -> Result<u32, ConvertError> {
+    v.get("frames")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| ConvertError::Io("ocr-worker: respuesta sin 'frames'".into()))
+}
+
+/// `{"skipped": bool, "text": …}` de `ocr_image`: `None` si la política de tamaño omitió la imagen.
+pub fn parse_image_text(v: &Value) -> Result<Option<String>, ConvertError> {
+    if v.get("skipped").and_then(Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    parse_ocr_text(v).map(Some)
+}
+
+/// Extensión de temporal según la firma del fichero (el worker decodifica por contenido; la extensión solo
+/// ayuda a los lectores que la miran). Desconocida → `img`.
+pub fn image_extension(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"BM") {
+        "bmp"
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        "tif"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "img"
+    }
+}
+
+/// Temporal de una imagen: se escribe al crearlo y se borra al soltarlo (también si la petición falla).
+struct TempImage(PathBuf);
+
+impl TempImage {
+    fn write(dir: &Path, bytes: &[u8]) -> Result<Self, ConvertError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(dir)?;
+        let name = format!(
+            "ocr-{}-{}.{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            image_extension(bytes)
+        );
+        // El guardián existe antes de escribir: si la escritura falla, el fichero parcial también se borra.
+        let guard = Self(dir.join(name));
+        std::fs::write(&guard.0, bytes)?;
+        Ok(guard)
+    }
+
+    fn path_string(&self) -> String {
+        self.0.display().to_string()
+    }
+}
+
+impl Drop for TempImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Motor OCR del convertidor sobre el worker `ocr`: imágenes sueltas y embebidas (`ac_convert::OcrSource`).
+/// Las llamadas son bloqueantes (se ejecutan en el hilo de bloqueo del trabajo).
+///
+/// Un documento = una instancia. Escribe la última imagen en un temporal y lo reutiliza si la misma imagen
+/// vuelve a pedirse (`image_frames` + `image_text` por fotograma); el presupuesto de escritura es por
+/// documento (`MAX_OCR_BYTES_PER_DOC`).
+pub struct WorkerOcr {
+    worker: WorkerHandle,
+    tmp_dir: PathBuf,
+    cancel: CancellationToken,
+    /// Último temporal escrito: (longitud, hash FNV-1a, guardián). Se borra al reemplazarse o al soltar.
+    cache: Mutex<Option<CachedImage>>,
+    /// Bytes escritos en temporales por este documento.
+    written: AtomicU64,
+}
+
+/// Entrada de caché de [`WorkerOcr`].
+struct CachedImage {
+    len: usize,
+    hash: u64,
+    tmp: TempImage,
+}
+
+/// FNV-1a de 64 bits: identifica la imagen para la caché (junto con su longitud).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+impl WorkerOcr {
+    pub fn new(worker: WorkerHandle, tmp_dir: PathBuf, cancel: CancellationToken) -> Self {
+        Self {
+            worker,
+            tmp_dir,
+            cancel,
+            cache: Mutex::new(None),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    /// Ruta del temporal con `image`. Reutiliza el último si es la misma imagen; si no, la escribe
+    /// (contando el presupuesto por documento).
+    fn temp_path(&self, image: &[u8]) -> Result<String, ConvertError> {
+        let len = image.len();
+        let hash = fnv1a(image);
+        let mut cache = self.cache.lock().map_err(|_| ConvertError::Io("ocr-cache".into()))?;
+        if let Some(c) = cache.as_ref()
+            && c.len == len
+            && c.hash == hash
+        {
+            return Ok(c.tmp.path_string());
+        }
+        let total = self.written.load(Ordering::Relaxed).saturating_add(len as u64);
+        if total > MAX_OCR_BYTES_PER_DOC {
+            return Err(ConvertError::Limit("ocrBytes".into()));
+        }
+        self.written.store(total, Ordering::Relaxed);
+        // Se suelta el anterior antes de escribir el nuevo: solo vive un temporal de imagen a la vez.
+        *cache = None;
+        let tmp = TempImage::write(&self.tmp_dir, image)?;
+        let path = tmp.path_string();
+        *cache = Some(CachedImage { len, hash, tmp });
+        Ok(path)
+    }
+
+    fn request(&self, cmd: Value, timeout: Duration) -> Result<Value, ConvertError> {
+        let cancelled = self.cancel.clone().cancelled_owned();
+        tauri::async_runtime::block_on(self.worker.request_until(cmd, timeout, cancelled)).map_err(map_ocr_error)
+    }
+}
+
+impl OcrSource for WorkerOcr {
+    fn image_frames(&self, image: &[u8]) -> Result<u32, ConvertError> {
+        let path = self.temp_path(image)?;
+        let v = self.request(json!({"cmd": "image_info", "path": path}), OCR_IMAGE_TIMEOUT)?;
+        parse_image_frames(&v)
+    }
+
+    fn image_text(&self, image: &[u8], frame: u32, embedded: bool) -> Result<Option<String>, ConvertError> {
+        let path = self.temp_path(image)?;
+        let cmd = json!({
+            "cmd": "ocr_image",
+            "path": path,
+            "frame": frame,
+            // Con `embedded` se aplica la política de tamaño del worker; si no, siempre se reconoce.
+            "force": !embedded,
+        });
+        let v = self.request(cmd, OCR_IMAGE_TIMEOUT)?;
+        parse_image_text(&v)
+    }
+}
+
+/// Borra los temporales `ocr-<pid>-<seq>.<ext>` de `dir` que no sean de este proceso (restos de ejecuciones
+/// anteriores que no llegaron a borrarse). Errores ignorados: es limpieza best-effort.
+fn sweep_stale_temps(dir: &Path, own_pid: u32) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_ocr_temp_name(&name) || ocr_temp_pid(&name) == Some(own_pid) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `ocr-*.*`: nombre de temporal de imagen del convertidor.
+fn is_ocr_temp_name(name: &str) -> bool {
+    name.starts_with("ocr-") && name.contains('.')
+}
+
+/// PID del nombre `ocr-<pid>-<seq>.<ext>`, si se puede leer.
+fn ocr_temp_pid(name: &str) -> Option<u32> {
+    name.strip_prefix("ocr-")?.split('-').next()?.parse().ok()
+}
+
+/// `true` si el ejecutable del worker `ocr` existe (sin él no hay OCR ni texto de PDF).
+fn worker_exe_found(worker: &WorkerHandle) -> bool {
+    worker.spec().exe.is_file()
+}
+
+/// `true` si el modelo de detección de OCR está instalado en los recursos de la aplicación.
+fn ocr_models_found(worker: &WorkerHandle) -> bool {
+    worker
+        .spec()
+        .resources_dir
+        .join("models")
+        .join("ocr")
+        .join(OCR_DET_MODEL)
+        .is_file()
 }
 
 /// Clave de reserva de una ruta de salida: en minúsculas, porque Windows no distingue mayúsculas.
@@ -603,6 +924,12 @@ struct JobCtx {
     cancel: Arc<AtomicBool>,
     token: CancellationToken,
     reserved: Arc<Mutex<HashSet<String>>>,
+    /// OCR activo para este trabajo: `converter.ocrEnabled` y el worker existe.
+    ocr: bool,
+    /// Imágenes embebidas (DOCX, PPTX, XLSX, ODS) también pasan por OCR: `converter.ocrEmbeddedImages`.
+    ocr_embedded: bool,
+    /// Carpeta de temporales de las imágenes que se envían al worker.
+    tmp_dir: PathBuf,
 }
 
 /// Procesa la cola de un trabajo (hilo de bloqueo).
@@ -661,9 +988,14 @@ fn convert_one(ctx: &JobCtx, index: usize, path: &Path) -> Progress {
         Ok(_) => {}
     }
     let source = WorkerPdfSource::new(ctx.worker.clone(), path.to_path_buf(), ctx.token.clone());
+    let ocr_source = ctx
+        .ocr
+        .then(|| WorkerOcr::new(ctx.worker.clone(), ctx.tmp_dir.clone(), ctx.token.clone()));
     let opts = ConvertOptions {
         limits: Limits::default(),
         pdf: Some(&source),
+        ocr: ocr_source.as_ref().map(|o| o as &dyn OcrSource),
+        ocr_embedded: ctx.ocr_embedded,
     };
     let converted = match convert_file(path, &opts, &ctx.cancel) {
         Ok(c) => c,
@@ -746,6 +1078,9 @@ fn spawn_job(app: &AppHandle, state: &ConverterState, expansion: Expansion, plan
             },
         );
     }
+    let settings = app.state::<AppState>();
+    let ocr = plan.ocr && worker_exe_found(&state.worker);
+    let ocr_embedded = plan.ocr_embedded;
     let ctx = JobCtx {
         app: app.clone(),
         worker: state.worker.clone(),
@@ -754,6 +1089,9 @@ fn spawn_job(app: &AppHandle, state: &ConverterState, expansion: Expansion, plan
         cancel,
         token,
         reserved: state.reserved.clone(),
+        ocr,
+        ocr_embedded,
+        tmp_dir: settings.paths.temp_dir(),
     };
     tauri::async_runtime::spawn_blocking(move || {
         if !notices.is_empty() {
@@ -788,14 +1126,14 @@ pub struct ConverterInfo {
 #[tauri::command]
 pub async fn converter_state(app: AppHandle, state: State<'_, ConverterState>) -> Result<ConverterInfo, String> {
     let settings = app.state::<AppState>().store.get().converter;
-    let exe = state.worker.spec().exe.clone();
+    let exe_found = worker_exe_found(&state.worker);
     Ok(ConverterInfo {
         settings,
         extensions: ac_convert::supported_extensions().to_vec(),
         worker_status: state.worker.status(),
-        worker_exe_found: exe.is_file(),
-        // Sin OCR en esta versión: el worker solo aporta texto nativo de PDF.
-        ocr_available: false,
+        worker_exe_found: exe_found,
+        // OCR disponible: ejecutable del worker y modelo de detección instalados (contrato C3).
+        ocr_available: exe_found && ocr_models_found(&state.worker),
     })
 }
 
@@ -1171,6 +1509,8 @@ mod tests {
             naming: OutputNaming::StemThenFullName,
             overwrite: false,
             recursive: false,
+            ocr: false,
+            ocr_embedded: false,
         };
         let input = dir.path().join("informe.pdf");
         let mut reserved = HashSet::new();
@@ -1190,6 +1530,8 @@ mod tests {
             naming: OutputNaming::StemThenFullName,
             overwrite: true,
             recursive: false,
+            ocr: false,
+            ocr_embedded: false,
         };
         let out = choose_output(&plan, &dir.path().join("a.txt"), &HashSet::new()).unwrap();
         assert_eq!(out, dir.path().join("a.md"));
@@ -1198,9 +1540,190 @@ mod tests {
     #[test]
     fn pages_are_placed_by_index_and_bounded() {
         let v = json!({"pages": [{"index": 1, "text": "dos"}, {"index": 0, "text": "uno"}]});
-        assert_eq!(parse_pages(&v).unwrap(), vec!["uno", "dos"]);
+        let texts: Vec<String> = parse_pages(&v).unwrap().into_iter().map(|p| p.text).collect();
+        assert_eq!(texts, vec!["uno", "dos"]);
         assert!(parse_pages(&json!({})).is_err());
         assert!(parse_pages(&json!({"pages": [{"index": 5, "text": "x"}]})).is_err());
+    }
+
+    /// Geometría de `pdf_text`: área = ancho × alto, imágenes acotadas por el worker; campos ausentes o
+    /// negativos son «desconocidos» (cero), nunca error.
+    #[test]
+    fn pages_carry_geometry_and_tolerate_missing_fields() {
+        let v = json!({"pages": [
+            {"index": 0, "text": "a", "width_pt": 612.0, "height_pt": 792.0, "image_area_pt2": 1000.5},
+            {"index": 1, "text": "", "width_pt": -3.0, "height_pt": 10.0},
+        ]});
+        let pages = parse_pages(&v).unwrap();
+        assert!((pages[0].geometry.area_pt2 - 612.0 * 792.0).abs() < 1.0);
+        assert!((pages[0].geometry.image_area_pt2 - 1000.5).abs() < 0.01);
+        assert_eq!(pages[1].geometry, PageGeometry::default());
+    }
+
+    #[test]
+    fn ocr_text_and_frames_are_parsed() {
+        assert_eq!(parse_ocr_text(&json!({"text": "hola"})).unwrap(), "hola");
+        assert!(parse_ocr_text(&json!({"lines": []})).is_err());
+        assert_eq!(parse_image_frames(&json!({"frames": 3, "width": 1})).unwrap(), 3);
+        assert!(parse_image_frames(&json!({"frames": 0})).is_err());
+        assert!(parse_image_frames(&json!({})).is_err());
+    }
+
+    /// `skipped: true` → sin texto (la política de tamaño del worker omitió la imagen).
+    #[test]
+    fn skipped_image_yields_no_text() {
+        assert_eq!(
+            parse_image_text(&json!({"skipped": true, "skip_reason": "small", "text": ""})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_image_text(&json!({"skipped": false, "text": "factura"})).unwrap(),
+            Some("factura".to_owned())
+        );
+        assert!(parse_image_text(&json!({"skipped": false})).is_err());
+    }
+
+    #[test]
+    fn ocr_remote_errors_map_to_convert_errors() {
+        let remote = |code: &str| WorkerError::Remote {
+            code: code.into(),
+            message: "m".into(),
+        };
+        assert_eq!(map_ocr_error(remote("ocr_unavailable")), ConvertError::OcrUnavailable);
+        assert_eq!(map_ocr_error(WorkerError::Cancelled), ConvertError::Cancelled);
+        assert_eq!(
+            map_ocr_error(remote("limit_pages")),
+            ConvertError::Limit("pdfPages".into())
+        );
+        // `bad_input` y `limit_pixels`: detalle fijo, sin el mensaje crudo del worker ("m" aquí).
+        assert_eq!(
+            map_ocr_error(remote("bad_input")),
+            ConvertError::Corrupt(DETAIL_IMAGE_UNSUPPORTED.into())
+        );
+        assert_eq!(
+            map_ocr_error(remote("limit_pixels")),
+            ConvertError::Limit("ocrPixels".into())
+        );
+        assert!(matches!(map_ocr_error(remote("internal")), ConvertError::Io(_)));
+        assert!(matches!(map_ocr_error(WorkerError::Timeout), ConvertError::Io(_)));
+        // El código que la UI recibe en JSON.
+        let v = serde_json::to_value(ConvertError::OcrUnavailable).unwrap();
+        assert_eq!(v["kind"], "ocrUnavailable");
+    }
+
+    #[test]
+    fn image_extension_follows_the_file_signature() {
+        assert_eq!(image_extension(b"\x89PNG\r\n\x1a\nxxxx"), "png");
+        assert_eq!(image_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), "jpg");
+        assert_eq!(image_extension(b"BMxxxx"), "bmp");
+        assert_eq!(image_extension(b"II*\0xxxx"), "tif");
+        assert_eq!(image_extension(b"MM\0*xxxx"), "tif");
+        assert_eq!(image_extension(b"GIF89a"), "gif");
+        assert_eq!(image_extension(b"RIFF\0\0\0\0WEBPVP8 "), "webp");
+        assert_eq!(image_extension(b"no es imagen"), "img");
+        assert_eq!(image_extension(b""), "img");
+    }
+
+    /// El temporal existe mientras vive el guardián y desaparece al soltarlo.
+    #[test]
+    fn temp_image_is_removed_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_dir = dir.path().join("tmp");
+        let path = {
+            let tmp = TempImage::write(&tmp_dir, b"\x89PNG\r\n\x1a\nabc").unwrap();
+            assert!(Path::new(&tmp.path_string()).is_file());
+            assert!(tmp.path_string().ends_with(".png"));
+            PathBuf::from(tmp.path_string())
+        };
+        assert!(!path.exists());
+        assert!(std::fs::read_dir(&tmp_dir).unwrap().next().is_none());
+    }
+
+    /// `WorkerOcr` con un worker que nunca se llama: solo se prueban las escrituras de temporales.
+    fn ocr_in(dir: &Path) -> WorkerOcr {
+        let spec = ac_workerhost::WorkerSpec::new(
+            std::env::temp_dir().join("no-existe-ac-worker.exe"),
+            ac_workerhost::Role::Ocr,
+            std::env::temp_dir(),
+        );
+        WorkerOcr::new(WorkerHandle::new(spec), dir.to_path_buf(), CancellationToken::new())
+    }
+
+    fn count_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map(|rd| rd.count()).unwrap_or(0)
+    }
+
+    /// La misma imagen reutiliza el temporal (una sola escritura); otra imagen lo reemplaza y borra el anterior.
+    #[test]
+    fn same_image_is_written_once_and_the_cache_keeps_one_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_dir = dir.path().join("tmp");
+        let ocr = ocr_in(&tmp_dir);
+        let a = b"\x89PNG\r\n\x1a\nimagen-a".to_vec();
+        let p1 = ocr.temp_path(&a).unwrap();
+        let p2 = ocr.temp_path(&a).unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(count_files(&tmp_dir), 1);
+        assert_eq!(ocr.written.load(Ordering::Relaxed), a.len() as u64);
+        let b = b"\xFF\xD8\xFFimagen-b".to_vec();
+        let p3 = ocr.temp_path(&b).unwrap();
+        assert_ne!(p1, p3);
+        assert!(!Path::new(&p1).exists());
+        assert!(Path::new(&p3).is_file());
+        assert_eq!(count_files(&tmp_dir), 1);
+        // Volver a la primera imagen la escribe de nuevo (solo se cachea la última).
+        ocr.temp_path(&a).unwrap();
+        assert_eq!(
+            ocr.written.load(Ordering::Relaxed),
+            (a.len() + b.len() + a.len()) as u64
+        );
+        drop(ocr);
+        assert!(std::fs::read_dir(&tmp_dir).unwrap().next().is_none());
+    }
+
+    /// El presupuesto es por documento: lo que supera `MAX_OCR_BYTES_PER_DOC` se rechaza con `ocrBytes`,
+    /// y un acierto de caché no consume presupuesto.
+    #[test]
+    fn ocr_bytes_budget_is_per_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_dir = dir.path().join("tmp");
+        let ocr = ocr_in(&tmp_dir);
+        let small = b"abcd".to_vec();
+        ocr.written.store(MAX_OCR_BYTES_PER_DOC - 4, Ordering::Relaxed);
+        ocr.temp_path(&small).unwrap();
+        assert_eq!(ocr.written.load(Ordering::Relaxed), MAX_OCR_BYTES_PER_DOC);
+        // Acierto de caché: no suma bytes y no falla aunque el presupuesto esté agotado.
+        ocr.temp_path(&small).unwrap();
+        assert_eq!(ocr.written.load(Ordering::Relaxed), MAX_OCR_BYTES_PER_DOC);
+        let other = b"efgh".to_vec();
+        assert_eq!(
+            ocr.temp_path(&other).unwrap_err(),
+            ConvertError::Limit("ocrBytes".into())
+        );
+        // Otro documento (otra instancia) empieza con su propio presupuesto.
+        let fresh = ocr_in(&tmp_dir);
+        assert!(fresh.temp_path(&other).is_ok());
+    }
+
+    /// Al arrancar se borran los `ocr-*.*` de otros pids (incluidos los de nombre raro) y se conservan los
+    /// del pid propio y los ajenos al patrón.
+    #[test]
+    fn sweep_removes_only_temps_from_other_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = std::process::id();
+        let other = own.wrapping_add(1);
+        let write = |name: String| std::fs::write(dir.path().join(name), b"x").unwrap();
+        write(format!("ocr-{own}-0.png"));
+        write(format!("ocr-{other}-0.png"));
+        write(format!("ocr-{}-7.jpg", other.wrapping_add(1)));
+        write("ocr-raro.png".to_owned());
+        write("notas.txt".to_owned());
+        assert_eq!(sweep_stale_temps(dir.path(), own), 3);
+        assert!(dir.path().join(format!("ocr-{own}-0.png")).is_file());
+        assert!(dir.path().join("notas.txt").is_file());
+        assert_eq!(count_files(dir.path()), 2);
+        // Directorio inexistente: no es un error.
+        assert_eq!(sweep_stale_temps(&dir.path().join("no-existe"), own), 0);
     }
 
     /// Los archivos no soportados ocupan filas (acotadas) pero no el cupo de archivos convertibles.
@@ -1208,7 +1731,7 @@ mod tests {
     fn quota_counts_supported_files_only() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..3 {
-            std::fs::write(dir.path().join(format!("a{i}.jpg")), b"x").unwrap();
+            std::fs::write(dir.path().join(format!("a{i}.bin")), b"x").unwrap();
         }
         for i in 0..=MAX_FILES_PER_JOB {
             std::fs::write(dir.path().join(format!("b{i:05}.txt")), b"x").unwrap();
@@ -1333,6 +1856,8 @@ mod tests {
                 naming: OutputNaming::StemThenFullName,
                 overwrite: false,
                 recursive: false,
+                ocr: false,
+                ocr_embedded: false,
             },
             token: token.into(),
         }
@@ -1364,6 +1889,8 @@ mod tests {
             naming: OutputNaming::StemThenFullName,
             overwrite: false,
             recursive: false,
+            ocr: false,
+            ocr_embedded: false,
         };
         // Sin overwrite nunca hay salidas a reemplazar.
         assert!(overwrite_targets(&entries, &plan).is_empty());

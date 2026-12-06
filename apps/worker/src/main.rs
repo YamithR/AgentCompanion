@@ -12,6 +12,7 @@
 //!
 //! Recursos: ver [`resources`]. Por defecto, la carpeta del exe (layout instalado).
 
+mod imaging;
 mod mt;
 mod ocr;
 mod pdf;

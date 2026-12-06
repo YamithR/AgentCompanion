@@ -5,6 +5,7 @@
 //! sus posiciones de celda (con presupuesto de bytes y nodos) y se rechaza el libro si el área
 //! filas × columnas supera `MAX_SHEET_AREA`. Así una hoja con `A1` y `CV1000000` no reserva ~3 GB.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use calamine::{Data, ExcelDateTime, Range, Reader, open_workbook_auto};
@@ -12,11 +13,13 @@ use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 
 use super::FormatReader;
+use super::image::{collect_named, embedded_text, lenient, read_media, relationships};
 use crate::ConvertError;
 use crate::ctx::Ctx;
 use crate::error::{corrupt, limit};
 use crate::limits::MAX_XML_NODES;
 use crate::model::{Block, Builder, Doc};
+use crate::xmldom;
 use crate::zipio::{self, Package};
 
 /// Celdas de área máxima (filas × columnas, contando desde la primera celda con datos) por hoja.
@@ -34,6 +37,7 @@ impl FormatReader for Sheet {
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
+        let mut package: Option<Package> = None;
         if ext != "xls" {
             // XLSX y ODS son ZIP: se comprueban límites antes de que calamine los descomprima.
             let mut zip = zipio::open(path, ctx)?;
@@ -46,7 +50,13 @@ impl FormatReader for Sheet {
             if ext == "xlsx" {
                 check_xlsx_extent(&mut zip, ctx)?;
             }
+            package = Some(zip);
         }
+        // Texto OCR de las imágenes embebidas, por hoja (solo con OCR embebido activo).
+        let images = match package.as_mut() {
+            Some(zip) if ctx.embedded_ocr() => sheet_image_texts(zip, ext == "ods", ctx)?,
+            _ => BTreeMap::new(),
+        };
 
         let mut workbook = open_workbook_auto(path).map_err(|e| corrupt(format_args!("hoja de cálculo: {e}")))?;
         let mut out = Builder::default();
@@ -60,14 +70,128 @@ impl FormatReader for Sheet {
                 }
             };
             let rows = trimmed_rows(&range, ctx)?;
-            if rows.is_empty() {
+            let texts = images.get(&name).map(Vec::as_slice).unwrap_or_default();
+            if rows.is_empty() && texts.is_empty() {
                 continue;
             }
             out.block(Block::Heading { level: 2, text: name });
-            out.block(Block::Table { rows });
+            if !rows.is_empty() {
+                out.block(Block::Table { rows });
+            }
+            for text in texts {
+                out.block(Block::ImageText {
+                    alt: String::new(),
+                    text: text.clone(),
+                });
+            }
         }
+        ctx.close_images();
         Ok(out.finish())
     }
+}
+
+/// Texto OCR de las imágenes de cada hoja (nombre de hoja → textos, en orden). Las imágenes que la
+/// política omite o cuyo OCR falla no aparecen.
+fn sheet_image_texts(
+    zip: &mut Package,
+    ods: bool,
+    ctx: &mut Ctx<'_>,
+) -> Result<BTreeMap<String, Vec<String>>, ConvertError> {
+    let sheets = if ods {
+        lenient(ods_pictures(zip, ctx))?
+    } else {
+        lenient(xlsx_pictures(zip, ctx))?
+    };
+    let mut out = BTreeMap::new();
+    let mut seq = 0u32;
+    for (sheet, parts) in sheets {
+        let mut texts = Vec::new();
+        for part in parts {
+            ctx.check()?;
+            seq = seq.saturating_add(1);
+            let Some(bytes) = read_media(zip, &part, ctx)? else {
+                ctx.report.images_skipped = ctx.report.images_skipped.saturating_add(1);
+                continue;
+            };
+            if let Some(text) = embedded_text(ctx, &bytes, seq)? {
+                texts.push(text);
+            }
+        }
+        if !texts.is_empty() {
+            out.insert(sheet, texts);
+        }
+    }
+    Ok(out)
+}
+
+/// Imágenes de cada hoja de un XLSX, en orden de libro: nombre → partes de medio. Hoja → dibujo
+/// (`xl/worksheets/_rels`) → `r:embed` de cada `a:blip` (`xl/drawings/_rels`).
+fn xlsx_pictures(zip: &mut Package, ctx: &mut Ctx<'_>) -> Result<Vec<(String, Vec<String>)>, ConvertError> {
+    let Some(bytes) = zipio::read_entry(zip, "xl/workbook.xml", ctx)? else {
+        return Ok(Vec::new());
+    };
+    let workbook = xmldom::parse(&bytes)?;
+    let Some(list) = workbook.child("sheets") else {
+        return Ok(Vec::new());
+    };
+    let book_rels = relationships(zip, "xl/workbook.xml", ctx)?;
+    let mut out = Vec::new();
+    for sheet in list.elements("sheet") {
+        let (Some(name), Some(rid)) = (sheet.attr("name"), sheet.attr("id")) else {
+            continue;
+        };
+        let Some(sheet_part) = book_rels.get(rid) else {
+            continue;
+        };
+        let sheet_rels = relationships(zip, &sheet_part.target, ctx)?;
+        let mut parts = Vec::new();
+        for drawing in sheet_rels.values().filter(|r| r.kind.ends_with("/drawing")) {
+            let Some(bytes) = zipio::read_entry(zip, &drawing.target, ctx)? else {
+                continue;
+            };
+            let root = xmldom::parse(&bytes)?;
+            let drawing_rels = relationships(zip, &drawing.target, ctx)?;
+            let mut blips = Vec::new();
+            collect_named(&root, "blip", &mut blips);
+            for blip in blips {
+                if let Some(rel) = blip.attr("embed").and_then(|id| drawing_rels.get(id)) {
+                    parts.push(rel.target.clone());
+                }
+            }
+        }
+        if !parts.is_empty() {
+            out.push((name.to_owned(), parts));
+        }
+    }
+    Ok(out)
+}
+
+/// Imágenes de cada tabla de un ODS (`content.xml`, `draw:image` con `Pictures/...`).
+fn ods_pictures(zip: &mut Package, ctx: &mut Ctx<'_>) -> Result<Vec<(String, Vec<String>)>, ConvertError> {
+    let Some(bytes) = zipio::read_entry(zip, "content.xml", ctx)? else {
+        return Ok(Vec::new());
+    };
+    let root = xmldom::parse(&bytes)?;
+    let mut tables = Vec::new();
+    collect_named(&root, "table", &mut tables);
+    let mut out = Vec::new();
+    for table in tables {
+        let Some(name) = table.attr("name") else {
+            continue;
+        };
+        let mut images = Vec::new();
+        collect_named(table, "image", &mut images);
+        let parts: Vec<String> = images
+            .iter()
+            .filter_map(|img| img.attr("href"))
+            .map(|href| href.trim_start_matches("./").to_owned())
+            .filter(|href| href.starts_with("Pictures/"))
+            .collect();
+        if !parts.is_empty() {
+            out.push((name.to_owned(), parts));
+        }
+    }
+    Ok(out)
 }
 
 /// Filas como texto, sin filas ni columnas vacías en los bordes. Vacío si la hoja no tiene datos.

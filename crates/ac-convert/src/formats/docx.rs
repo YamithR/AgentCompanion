@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::FormatReader;
+use super::image::Pictures;
 use crate::ConvertError;
 use crate::ctx::Ctx;
 use crate::error::corrupt;
@@ -45,8 +46,11 @@ impl FormatReader for Docx {
         let root = xmldom::parse(&document)?;
         let body = root.child("body").ok_or_else(|| corrupt("docx: falta w:body"))?;
 
+        let mut pics = Pictures::for_part(&mut zip, "word/document.xml", 0, ctx)?;
         let mut out = Builder::default();
-        walk_blocks(body, &headings, &numbering, &style_numbering, &mut out, ctx)?;
+        walk_blocks(body, &headings, &numbering, &style_numbering, &mut pics, &mut out, ctx)?;
+        // Resumen de imágenes omitidas (`imagesSkipped:<n>`), igual que en image.rs y sheet.rs.
+        ctx.close_images();
         Ok(out.finish())
     }
 }
@@ -56,13 +60,14 @@ fn walk_blocks(
     headings: &Headings,
     numbering: &Numbering,
     style_numbering: &StyleNumbering,
+    pics: &mut Pictures<'_>,
     out: &mut Builder,
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
 ) -> Result<(), ConvertError> {
     for child in container.child_elements() {
         ctx.check()?;
         match child.name.as_str() {
-            "p" => paragraph(child, headings, numbering, style_numbering, out),
+            "p" => paragraph(child, headings, numbering, style_numbering, pics, out, ctx)?,
             "tbl" => {
                 let rows = table_rows(child);
                 if !rows.is_empty() {
@@ -72,7 +77,7 @@ fn walk_blocks(
             // Controles de contenido (sdt): su contenido es bloque normal.
             "sdt" => {
                 if let Some(content) = child.child("sdtContent") {
-                    walk_blocks(content, headings, numbering, style_numbering, out, ctx)?;
+                    walk_blocks(content, headings, numbering, style_numbering, pics, out, ctx)?;
                 }
             }
             _ => {}
@@ -81,11 +86,17 @@ fn walk_blocks(
     Ok(())
 }
 
+/// Imagen de un párrafo: texto alternativo y id de relación (`r:embed`, o `r:id` en VML).
+struct Picture {
+    alt: String,
+    rid: Option<String>,
+}
+
 /// Texto acumulado de un párrafo, con sus imágenes y saltos de página.
 #[derive(Default)]
 struct Acc {
     text: String,
-    images: Vec<String>,
+    images: Vec<Picture>,
     page_break: bool,
 }
 
@@ -94,8 +105,10 @@ fn paragraph(
     headings: &Headings,
     numbering: &Numbering,
     style_numbering: &StyleNumbering,
+    pics: &mut Pictures<'_>,
     out: &mut Builder,
-) {
+    ctx: &mut Ctx<'_>,
+) -> Result<(), ConvertError> {
     let mut acc = Acc::default();
     collect_text(p, &mut acc);
     let ppr = p.child("pPr");
@@ -123,12 +136,14 @@ fn paragraph(
             (None, None) => out.block(Block::Para { text }),
         }
     }
-    for alt in acc.images {
-        out.block(Block::Image { alt });
+    for pic in acc.images {
+        let block = pics.block(ctx, pic.alt, pic.rid.as_deref())?;
+        out.block(block);
     }
     if acc.page_break {
         out.block(Block::PageBreak);
     }
+    Ok(())
 }
 
 /// Recorre el párrafo en orden de documento. Omite `pPr` (propiedades) y textos borrados.
@@ -154,7 +169,12 @@ fn collect_text(el: &Element, acc: &mut Acc) {
                     .and_then(|d| d.attr("descr").or_else(|| d.attr("name")))
                     .unwrap_or("")
                     .to_owned();
-                acc.images.push(alt);
+                let rid = child
+                    .find_descendant("blip")
+                    .or_else(|| child.find_descendant("imagedata"))
+                    .and_then(|b| b.attr("embed").or_else(|| b.attr("id")))
+                    .map(str::to_owned);
+                acc.images.push(Picture { alt, rid });
                 collect_text(child, acc);
             }
             _ => collect_text(child, acc),

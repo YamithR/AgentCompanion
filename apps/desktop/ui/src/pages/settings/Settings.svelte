@@ -6,6 +6,7 @@
   import Toggle from '../../lib/Toggle.svelte';
   import {
     api,
+    converter,
     isTranslateFailure,
     onSettingsChanged,
     onWorkerStatus,
@@ -45,6 +46,11 @@
   let tab = $state<Tab>(tabs.includes(initialTab) ? initialTab : 'general');
   let saved = $state<Settings | null>(null);
   let draft = $state<Settings | null>(null);
+  /** Motor OCR del convertidor listo (worker y modelos). Solo informa: no se guarda con los ajustes. */
+  let ocrAvailable = $state(false);
+  /** Interruptores de OCR: se muestran activos solo si el ajuste está activo y el motor disponible. */
+  const ocrToggleOn = $derived(draft?.converter.ocrEnabled === true && ocrAvailable);
+  const ocrImagesToggleOn = $derived(draft?.converter.ocrEmbeddedImages === true && ocrAvailable);
   let info = $state<AppInfo | null>(null);
   let saving = $state(false);
   let error = $state('');
@@ -190,6 +196,10 @@
       translator
         .workerStatus()
         .then((w) => (worker = w))
+        .catch(() => {});
+      converter
+        .state()
+        .then((c) => (ocrAvailable = c.ocrAvailable))
         .catch(() => {});
       const s = await api.getSettings();
       saved = s;
@@ -585,18 +595,29 @@
             <div class="label">
               <div>{t('settings.converter.ocr')}</div>
               <div class="desc">{t('settings.converter.ocrDesc')}</div>
-              <div class="desc">{t('settings.converter.ocrSoon')}</div>
+              {#if !ocrAvailable}
+                <div class="desc">{t('settings.converter.ocrUnavailable')}</div>
+              {/if}
             </div>
-            <Toggle checked={false} label={t('settings.converter.ocr')} disabled />
+            <Toggle
+              bind:checked={() => ocrToggleOn, (v) => { if (draft) draft.converter.ocrEnabled = v; }}
+              label={t('settings.converter.ocr')}
+              disabled={!ocrAvailable}
+            />
           </div>
-          <div class="row">
-            <div class="label">
-              <div>{t('settings.converter.ocrImages')}</div>
-              <div class="desc">{t('settings.converter.ocrImagesDesc')}</div>
-              <div class="desc">{t('settings.converter.ocrSoon')}</div>
+          {#if draft.converter.ocrEnabled}
+            <div class="row">
+              <div class="label">
+                <div>{t('settings.converter.ocrImages')}</div>
+                <div class="desc">{t('settings.converter.ocrImagesDesc')}</div>
+              </div>
+              <Toggle
+                bind:checked={() => ocrImagesToggleOn, (v) => { if (draft) draft.converter.ocrEmbeddedImages = v; }}
+                label={t('settings.converter.ocrImages')}
+                disabled={!ocrAvailable}
+              />
             </div>
-            <Toggle checked={false} label={t('settings.converter.ocrImages')} disabled />
-          </div>
+          {/if}
           <div class="row">
             <div class="label">{t('settings.converter.recursive')}</div>
             <Toggle bind:checked={draft.converter.recursive} label={t('settings.converter.recursive')} />
