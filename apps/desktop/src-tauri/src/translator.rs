@@ -808,6 +808,10 @@ pub enum SelectionPayload {
         method: Method,
         source_process: Option<String>,
     },
+    /// Texto ya reconocido por otra función (OCR de pantalla): la UI lo traduce como una captura.
+    Text {
+        text: String,
+    },
     Failed {
         error: SelectionError,
     },
@@ -892,6 +896,18 @@ pub fn translate_selection(app: &AppHandle) {
 /// `true` si la última captura terminó hace menos de [`CAPTURE_COOLDOWN`].
 fn in_cooldown(done_at: Option<Instant>, now: Instant) -> bool {
     done_at.is_some_and(|t| now.saturating_duration_since(t) < CAPTURE_COOLDOWN)
+}
+
+/// Entrega un texto ya reconocido (OCR de pantalla) al traductor. Queda pendiente hasta que la UI lo recoge
+/// con `translator_take_selection`, así que no se pierde si la página aún no está montada.
+pub fn offer_text(app: &AppHandle, text: String) {
+    if let Some(state) = app.try_state::<TranslatorState>()
+        && let Ok(mut p) = state.pending_selection.lock()
+    {
+        *p = Some(SelectionPayload::Text { text });
+    }
+    show(app);
+    let _ = app.emit_to(WindowKind::Translator.label(), SELECTION_READY, ());
 }
 
 /// La UI recoge (y consume) la captura pendiente, si la hay.

@@ -20,6 +20,8 @@ pub struct AppState {
     /// Momento en que ClipNotes se ocultó por perder el foco (para que el clic en la bandeja
     /// que provocó esa pérdida de foco no la vuelva a mostrar).
     pub clipnotes_hidden_on_blur: Mutex<Option<Instant>>,
+    /// Capturas en memoria del extractor de pantalla (fase 6), con caducidad por inactividad.
+    pub screen_ocr: crate::screen_ocr::ScreenSessions,
 }
 
 impl AppState {
@@ -30,6 +32,7 @@ impl AppState {
             hotkeys: Mutex::new(HotkeyManager::new()),
             startup_hotkey_failures: Mutex::new(Vec::new()),
             clipnotes_hidden_on_blur: Mutex::new(None),
+            screen_ocr: Default::default(),
         }
     }
 }

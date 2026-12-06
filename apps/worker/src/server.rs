@@ -9,7 +9,7 @@
 //! - `ocr` (contrato C2; claves en snake_case):
 //!   - `image_info {path}` → `{frames, width, height, bytes}`. `frames` = páginas de un TIFF; 1 en el resto.
 //!     `width`/`height` son del primer fotograma; `bytes` es el tamaño del fichero.
-//!   - `ocr_image {path, frame?: u32 = 0, force?: bool = false}` →
+//!   - `ocr_image {path, frame?: u32 = 0, force?: bool = false, engine?: "fast"|"accurate"|"paddle"|"windows"}` →
 //!     `{skipped, skip_reason?: "small", frame, width, height, lines, text, engine, ms}`.
 //!     Sin `force` se aplica `ac_ocr::should_ocr_image(width, height, bytes_del_fichero)`; si no pasa,
 //!     `skipped = true`, `skip_reason = "small"`, `lines = []`, `text = ""` y `engine = null` (no hay OCR).
@@ -32,8 +32,17 @@
 //!   - Errores: `ocr_unavailable` (no carga ORT ni los modelos y no hay respaldo de Windows con idioma),
 //!     `bad_input` (fichero ilegible, formato no soportado o corrupto), `bad_request` (argumentos),
 //!     `limit_pages`, `limit_lines`, `limit_bytes`, `limit_pixels`, `frame_out_of_range`, `internal`.
-//!   - Motor: PaddleOCR (PP-OCRv6 Small). Si no se puede crear, respaldo `ac_winocr` (solo Windows) con el
-//!     primer idioma instalado `es*`, luego `en*`, luego el primero (`engine = "windows"`).
+//!   - Parámetro `engine` (opcional; ausente o `null` = `accurate`; otro valor = `bad_request`, se valida
+//!     antes de leer la imagen). Solo elige el motor; la política `force`/`small` no cambia.
+//!     - `accurate` (y `paddle`, alias): PaddleOCR (PP-OCRv6 Small); si no se puede crear, respaldo
+//!       `ac_winocr` (solo Windows).
+//!     - `fast`: `ac_winocr` (Windows.Media.Ocr); si no se puede crear, PaddleOCR.
+//!     - `windows`: solo `ac_winocr`, sin respaldo.
+//!
+//!     El respaldo de Windows elige el primer idioma instalado `es*`, luego `en*`, luego el primero. Solo un
+//!     fallo al crear un motor pasa al siguiente; un error del reconocimiento se devuelve tal cual. `engine`
+//!     de la respuesta es el motor que reconoció (`"paddle"` | `"windows"`). Si ninguno sirve,
+//!     `ocr_unavailable` con el motivo de cada uno.
 //!   - Los timeouts por petición (60 s imagen, 120 s página PDF) los aplica el cliente: el worker es
 //!     secuencial y cancelar significa matar el proceso.
 //! - `mt`: `translate {text, src, tgt}` → `{text, ms}`;
@@ -53,7 +62,7 @@ use image::DynamicImage;
 use serde_json::{Map, Value, json};
 
 use crate::imaging::{self, OcrDecision};
-use crate::ocr::{OcrEngine, PaddleEngine};
+use crate::ocr::{OcrEngine, OcrPage, PaddleEngine};
 use crate::pdf::{self, PdfEngine};
 use crate::protocol::{ProtoError, Request, Writer, error_response, ok_response};
 use crate::resources::Resources;
@@ -134,16 +143,74 @@ fn ocr_error(e: anyhow::Error) -> ProtoError {
     }
 }
 
-/// Motor de OCR activo y el nombre que recibe el cliente (`paddle` | `windows`).
-struct OcrBackend {
-    name: &'static str,
-    engine: Box<dyn OcrEngine>,
+/// Motor pedido por el cliente en `ocr_image` (`engine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnginePref {
+    /// `accurate` (defecto; alias `paddle`): PaddleOCR y, si no se puede crear, respaldo de Windows.
+    Accurate,
+    /// `fast`: Windows.Media.Ocr y, si no se puede crear, PaddleOCR.
+    Fast,
+    /// `windows`: solo Windows.Media.Ocr, sin respaldo.
+    Windows,
+}
+
+/// Motor concreto que reconoce; su nombre es el `engine` de la respuesta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Paddle,
+    Windows,
+}
+
+impl EnginePref {
+    /// Valor del argumento `engine`: ausente o `null` = `accurate`; texto desconocido = `bad_request`.
+    pub fn parse(v: Option<&Value>) -> Result<Self, ProtoError> {
+        match v {
+            None | Some(Value::Null) => Ok(Self::Accurate),
+            Some(Value::String(s)) => match s.as_str() {
+                "accurate" | "paddle" => Ok(Self::Accurate),
+                "fast" => Ok(Self::Fast),
+                "windows" => Ok(Self::Windows),
+                other => Err(ProtoError::new("bad_request", format!("'engine' desconocido: {other}"))),
+            },
+            Some(_) => Err(ProtoError::new("bad_request", "'engine' debe ser texto")),
+        }
+    }
+
+    /// Orden de intento. Solo un fallo al crear el motor pasa al siguiente.
+    pub fn chain(self) -> &'static [Kind] {
+        match self {
+            Self::Accurate => &[Kind::Paddle, Kind::Windows],
+            Self::Fast => &[Kind::Windows, Kind::Paddle],
+            Self::Windows => &[Kind::Windows],
+        }
+    }
+}
+
+impl Kind {
+    /// Nombre que recibe el cliente en `engine`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Paddle => "paddle",
+            Self::Windows => "windows",
+        }
+    }
+
+    /// Nombre legible para los mensajes de error.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Paddle => "PaddleOCR",
+            Self::Windows => "OCR de Windows",
+        }
+    }
 }
 
 pub struct State {
     role: Role,
     res: Resources,
-    ocr: Option<OcrBackend>,
+    /// Motor PaddleOCR cacheado; se crea en la primera petición que lo necesite.
+    paddle: Option<Box<dyn OcrEngine>>,
+    /// Motor de Windows cacheado; se crea en la primera petición que lo necesite.
+    windows: Option<Box<dyn OcrEngine>>,
     pdf: Option<PdfEngine>,
     mt: HashMap<(String, String), mt::Translator>,
     debug_cmds: bool,
@@ -156,7 +223,8 @@ impl State {
         Self {
             role,
             res,
-            ocr: None,
+            paddle: None,
+            windows: None,
             pdf: None,
             mt: HashMap::new(),
             debug_cmds: std::env::var(DEBUG_CMDS_ENV).is_ok_and(|v| v == "1"),
@@ -177,8 +245,8 @@ impl State {
         Value::Object(m)
     }
 
-    /// PaddleOCR: ORT por ruta absoluta y luego los modelos. El error es texto para el respaldo.
-    fn paddle(&self) -> Result<PaddleEngine, String> {
+    /// PaddleOCR: ORT por ruta absoluta y luego los modelos. El error es texto para la cadena de motores.
+    fn init_paddle(&self) -> Result<PaddleEngine, String> {
         ocr::init_ort(&self.res.ort_dll()).map_err(|e| format!("{e:#}"))?;
         let t = Instant::now();
         let eng = PaddleEngine::new(&self.res.ocr_dir()).map_err(|e| format!("{e:#}"))?;
@@ -186,50 +254,53 @@ impl State {
         Ok(eng)
     }
 
-    /// Motor de OCR: PaddleOCR; si no se puede crear, el respaldo de Windows (solo con idioma instalado).
-    /// Si ninguno sirve, `ocr_unavailable` con los dos motivos. Un fallo se reintenta en la siguiente petición.
-    fn ocr_backend(&mut self) -> Result<&mut OcrBackend, ProtoError> {
-        if self.ocr.is_none() {
-            let paddle_err = match self.paddle() {
-                Ok(eng) => {
-                    self.ocr = Some(OcrBackend {
-                        name: "paddle",
-                        engine: Box::new(eng),
-                    });
-                    None
+    /// Motor de Windows (`Windows.Media.Ocr`) con el idioma `es` > `en` > primero instalado.
+    fn init_windows(&self) -> Result<Box<dyn OcrEngine>, String> {
+        if !self.windows_fallback {
+            return Err("respaldo de Windows desactivado".into());
+        }
+        match ocr::windows_fallback().map_err(|e| format!("{e:#}"))? {
+            Some(eng) => Ok(eng),
+            None => Err("sin idioma de OCR de Windows instalado".into()),
+        }
+    }
+
+    /// Motor `kind`, creándolo si hace falta. Un error no se cachea: se reintenta en la siguiente petición.
+    fn engine_mut(&mut self, kind: Kind) -> Result<&mut dyn OcrEngine, String> {
+        match kind {
+            Kind::Paddle => {
+                if self.paddle.is_none() {
+                    let eng = self.init_paddle()?;
+                    self.paddle = Some(Box::new(eng));
                 }
-                Err(e) => Some(e),
-            };
-            if let Some(pe) = paddle_err {
-                let fallback = if self.windows_fallback {
-                    ocr::windows_fallback().map_err(|e| format!("{e:#}"))
-                } else {
-                    Ok(None)
-                };
-                match fallback {
-                    Ok(Some(engine)) => {
-                        tracing::warn!("PaddleOCR no disponible; se usa el respaldo de Windows: {pe}");
-                        self.ocr = Some(OcrBackend {
-                            name: "windows",
-                            engine,
-                        });
-                    }
-                    Ok(None) => {
-                        return Err(ProtoError::new(
-                            "ocr_unavailable",
-                            format!("PaddleOCR no disponible ({pe}); sin idioma de OCR de Windows"),
-                        ));
-                    }
-                    Err(fe) => {
-                        return Err(ProtoError::new(
-                            "ocr_unavailable",
-                            format!("PaddleOCR no disponible ({pe}); respaldo de Windows: {fe}"),
-                        ));
-                    }
+                Ok(self.paddle.as_deref_mut().expect("inicializado"))
+            }
+            Kind::Windows => {
+                if self.windows.is_none() {
+                    self.windows = Some(self.init_windows()?);
                 }
+                Ok(self.windows.as_deref_mut().expect("inicializado"))
             }
         }
-        Ok(self.ocr.as_mut().expect("inicializado"))
+    }
+
+    /// Reconoce con la cadena del motor pedido. Solo un fallo al crear un motor pasa al siguiente; un error
+    /// del reconocimiento se devuelve tal cual. Si ningún motor se crea, `ocr_unavailable` con cada motivo.
+    fn recognize(&mut self, img: &DynamicImage, pref: EnginePref) -> Result<(Kind, OcrPage), ProtoError> {
+        let mut motivos = Vec::new();
+        for (i, &kind) in pref.chain().iter().enumerate() {
+            match self.engine_mut(kind) {
+                Ok(eng) => {
+                    if i > 0 {
+                        tracing::warn!(motor = kind.name(), "motor OCR de respaldo usado");
+                    }
+                    let page = eng.recognize(img).map_err(ocr_error)?;
+                    return Ok((kind, page));
+                }
+                Err(e) => motivos.push(format!("{} no disponible ({e})", kind.label())),
+            }
+        }
+        Err(ProtoError::new("ocr_unavailable", motivos.join("; ")))
     }
 
     fn pdf_engine(&mut self) -> Result<&PdfEngine, ProtoError> {
@@ -293,9 +364,10 @@ impl State {
                 let path = PathBuf::from(req.str_arg("path")?);
                 let frame = frame_arg(req)?;
                 let force = force_arg(req)?;
+                let pref = EnginePref::parse(req.args.get("engine"))?;
                 let (img, bytes) = imaging::load_frame(&path, frame)?;
                 out.insert("frame".into(), json!(frame));
-                self.ocr_into(&img, bytes, force, &mut out)?;
+                self.ocr_into(&img, bytes, force, pref, &mut out)?;
             }
             (Role::Ocr, "pdf_text") => {
                 let path = PathBuf::from(req.str_arg("path")?);
@@ -333,7 +405,7 @@ impl State {
                 let img = pdf.render_page(&path, page, dpi).map_err(pdf_error)?;
                 out.insert("page".into(), json!(page));
                 // Una página rasterizada para OCR se reconoce siempre (force = true).
-                self.ocr_into(&img, 0, true, &mut out)?;
+                self.ocr_into(&img, 0, true, EnginePref::Accurate, &mut out)?;
             }
             (Role::Mt, "translate") => {
                 let text = req.str_arg("text")?.to_string();
@@ -382,12 +454,14 @@ impl State {
         Ok(out)
     }
 
-    /// Política de OCR (`force` la salta) y, si procede, reconocimiento. Rellena `out` con el contrato C2.
+    /// Política de OCR (`force` la salta) y, si procede, reconocimiento con el motor `pref`.
+    /// Rellena `out` con el contrato C2.
     fn ocr_into(
         &mut self,
         img: &DynamicImage,
         bytes: u64,
         force: bool,
+        pref: EnginePref,
         out: &mut Map<String, Value>,
     ) -> Result<(), ProtoError> {
         let t = Instant::now();
@@ -403,9 +477,7 @@ impl State {
                 out.insert("engine".into(), Value::Null);
             }
             OcrDecision::Run => {
-                let backend = self.ocr_backend()?;
-                let name = backend.name;
-                let page = backend.engine.recognize(img).map_err(ocr_error)?;
+                let (kind, page) = self.recognize(img, pref)?;
                 imaging::check_ocr_lines(page.lines.len())?;
                 let (lines, text) = ocr::reading_output(page.lines);
                 out.insert("skipped".into(), json!(false));
@@ -414,7 +486,7 @@ impl State {
                     serde_json::to_value(&lines).map_err(anyhow::Error::from)?,
                 );
                 out.insert("text".into(), json!(text));
-                out.insert("engine".into(), json!(name));
+                out.insert("engine".into(), json!(kind.name()));
             }
         }
         out.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
@@ -660,7 +732,10 @@ mod tests {
         assert_eq!(body["lines"], json!([]));
         assert_eq!(body["text"], json!(""));
         assert_eq!(body["engine"], Value::Null);
-        assert!(s.ocr.is_none(), "la política no debe arrancar el motor");
+        assert!(
+            s.paddle.is_none() && s.windows.is_none(),
+            "la política no debe arrancar el motor"
+        );
     }
 
     #[test]
@@ -693,6 +768,79 @@ mod tests {
             s.handle(&Request::parse(&force).unwrap()).unwrap_err().code,
             "bad_request"
         );
+    }
+
+    #[test]
+    fn engine_arg_defaults_and_aliases() {
+        assert_eq!(EnginePref::parse(None).unwrap(), EnginePref::Accurate);
+        assert_eq!(EnginePref::parse(Some(&Value::Null)).unwrap(), EnginePref::Accurate);
+        assert_eq!(
+            EnginePref::parse(Some(&json!("accurate"))).unwrap(),
+            EnginePref::Accurate
+        );
+        assert_eq!(EnginePref::parse(Some(&json!("paddle"))).unwrap(), EnginePref::Accurate);
+        assert_eq!(EnginePref::parse(Some(&json!("fast"))).unwrap(), EnginePref::Fast);
+        assert_eq!(EnginePref::parse(Some(&json!("windows"))).unwrap(), EnginePref::Windows);
+    }
+
+    #[test]
+    fn engine_arg_rejects_unknown_values() {
+        for bad in [json!("turbo"), json!("FAST"), json!(""), json!(5), json!(true)] {
+            assert_eq!(EnginePref::parse(Some(&bad)).unwrap_err().code, "bad_request", "{bad}");
+        }
+    }
+
+    #[test]
+    fn engine_chains_put_the_preferred_engine_first() {
+        assert_eq!(EnginePref::Accurate.chain(), &[Kind::Paddle, Kind::Windows]);
+        assert_eq!(EnginePref::Fast.chain(), &[Kind::Windows, Kind::Paddle]);
+        assert_eq!(EnginePref::Windows.chain(), &[Kind::Windows]);
+        assert_eq!(Kind::Paddle.name(), "paddle");
+        assert_eq!(Kind::Windows.name(), "windows");
+    }
+
+    #[test]
+    fn engine_arg_is_validated_before_reading_the_image() {
+        // Un fichero inexistente daría `bad_input`; el argumento inválido debe responder antes.
+        let mut s = ocr_state();
+        let line = json!({"id":1,"cmd":"ocr_image","path":"C:\\ac-no-existe\\x.png","engine":"turbo"}).to_string();
+        assert_eq!(
+            s.handle(&Request::parse(&line).unwrap()).unwrap_err().code,
+            "bad_request"
+        );
+    }
+
+    #[test]
+    fn engine_choice_does_not_change_the_small_image_policy() {
+        // Con `fast` una imagen pequeña también se salta y no arranca ningún motor.
+        let (_d, p) = tmp_png(16, 16);
+        let mut s = ocr_state();
+        let line = json!({"id":1,"cmd":"ocr_image","path":p,"engine":"fast"}).to_string();
+        let body = s.handle(&Request::parse(&line).unwrap()).unwrap();
+        assert_eq!(body["skipped"], json!(true));
+        assert_eq!(body["engine"], Value::Null);
+        assert!(s.paddle.is_none() && s.windows.is_none());
+    }
+
+    #[test]
+    fn forced_engine_without_any_backend_reports_each_reason() {
+        let (_d, p) = tmp_png(16, 16);
+        let mut s = ocr_state();
+        // Sin respaldo de Windows y sin ORT: `accurate` y `fast` fallan con los dos motivos.
+        for engine in ["accurate", "fast"] {
+            let line = json!({"id":1,"cmd":"ocr_image","path":p,"force":true,"engine":engine}).to_string();
+            let err = s.handle(&Request::parse(&line).unwrap()).unwrap_err();
+            assert_eq!(err.code, "ocr_unavailable", "{engine}");
+            assert!(err.message.contains("PaddleOCR"), "{engine}: {}", err.message);
+            assert!(err.message.contains("OCR de Windows"), "{engine}: {}", err.message);
+        }
+        // `windows` no prueba PaddleOCR: solo informa el motivo de Windows.
+        let line = json!({"id":1,"cmd":"ocr_image","path":p,"force":true,"engine":"windows"}).to_string();
+        let err = s.handle(&Request::parse(&line).unwrap()).unwrap_err();
+        assert_eq!(err.code, "ocr_unavailable");
+        assert!(err.message.contains("OCR de Windows"));
+        assert!(!err.message.contains("PaddleOCR"), "{}", err.message);
+        assert!(s.paddle.is_none() && s.windows.is_none());
     }
 
     #[test]

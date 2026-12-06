@@ -8,9 +8,11 @@ use ac_core::settings::UiLanguage;
 
 use tauri::window::Color;
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    Window, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Theme, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, Window, WindowEvent,
 };
+
+use ac_screen::PxRect;
 
 use crate::clipnotes::{self, ClipNotesState};
 use crate::state::{AppState, PluginRegistrar};
@@ -289,6 +291,34 @@ pub fn position_top_right(app: &AppHandle, w: &WebviewWindow) {
 pub fn apply_clipnotes_always_on_top(app: &AppHandle, on_top: bool) {
     if let Some(w) = app.get_webview_window(WindowKind::ClipNotes.label()) {
         let _ = w.set_always_on_top(on_top);
+    }
+}
+
+/// Overlay del extractor de pantalla: ventana sin bordes y siempre encima, colocada con píxeles físicos
+/// sobre el área completa del monitor. Se crea oculta y se muestra al final, ya en su posición.
+pub fn open_overlay(app: &AppHandle, label: &str, page: &str, rect: PxRect) -> tauri::Result<WebviewWindow> {
+    let w = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .build()?;
+    w.set_position(PhysicalPosition::new(rect.x, rect.y))?;
+    w.set_size(PhysicalSize::new(rect.w as u32, rect.h as u32))?;
+    // Segunda posición tras fijar el tamaño: si el monitor tiene otro DPI, Windows reescala al mover.
+    w.set_position(PhysicalPosition::new(rect.x, rect.y))?;
+    w.show()?;
+    w.set_focus()?;
+    Ok(w)
+}
+
+/// Oculta y cierra un overlay por etiqueta. Si no existe, no hace nada.
+pub fn close_overlay(app: &AppHandle, label: &str) {
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.hide();
+        let _ = w.close();
     }
 }
 

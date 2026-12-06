@@ -25,6 +25,7 @@ ac-translate.workspace = true
 ac-convert.workspace = true
 ac-workerhost.workspace = true
 ac-selection.workspace = true
+ac-screen.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "macros", "rt"] }
 tokio-util.workspace = true
 async-trait.workspace = true
@@ -34,6 +35,9 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
+# PNG en memoria para la vista previa del overlay y el temporal del OCR de pantalla.
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+base64 = "0.23.1"
 
 tauri = { version = "=2.13.0", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "=2.5.5"

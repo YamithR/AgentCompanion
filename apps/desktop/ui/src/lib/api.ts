@@ -355,6 +355,7 @@ export type SelectionError =
 
 export type SelectionPayload =
   | { kind: 'captured'; text: string; method: 'uia' | 'clipboard'; sourceProcess: string | null }
+  | { kind: 'text'; text: string }
   | { kind: 'failed'; error: SelectionError };
 
 export const TRANSLATOR_SHOWN = 'translator-shown';
@@ -513,3 +514,65 @@ export function onConvertJobDone(cb: (job: number) => void): Promise<UnlistenFn>
 export function onConvertJobNotice(cb: (n: ConvertNotice) => void): Promise<UnlistenFn> {
   return listen<ConvertNotice>(CONVERTER_JOB_NOTICE, (e) => cb(e.payload));
 }
+
+// ---------------------------------------------------------------------------
+// OCR de pantalla (fase 6). Espejo de los comandos `screen_*` del backend.
+// Los campos viajan en camelCase; los argumentos de `invoke` se pasan tal cual
+// (Tauri convierte camelCase de JS a snake_case de Rust).
+// ---------------------------------------------------------------------------
+
+/** Rectángulo en píxeles de la captura del monitor (no del CSS). */
+export interface ScreenRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Respuesta de `screen_overlay_frame`: PNG en base64 de la captura de un monitor. */
+export interface ScreenOverlayFrame {
+  pngDataUrl: string;
+  width: number;
+  height: number;
+  scale: number;
+}
+
+/** Respuesta de `screen_ocr_run`. */
+export interface ScreenOcrResult {
+  text: string;
+  engine: 'paddle' | 'windows';
+  /** Líneas tal como las devuelve el worker (`{text, bbox, confidence}`). */
+  lines: unknown[];
+}
+
+/** Acción tras reconocer la selección. */
+export type ScreenOcrAction = 'copy' | 'translate';
+
+/** `ScreenOcrError` serializado (`{kind}`). */
+export type ScreenOcrError =
+  | { kind: 'noMonitors' }
+  | { kind: 'capture'; detail: string }
+  | { kind: 'ocrUnavailable' }
+  | { kind: 'emptyResult' }
+  | { kind: 'sessionExpired' }
+  | { kind: 'invalidSelection' };
+
+export function isScreenOcrError(e: unknown): e is ScreenOcrError {
+  return typeof e === 'object' && e !== null && typeof (e as { kind?: unknown }).kind === 'string' && 'kind' in e
+    && ['noMonitors', 'capture', 'ocrUnavailable', 'emptyResult', 'sessionExpired', 'invalidSelection'].includes(
+      (e as { kind: string }).kind,
+    );
+}
+
+export const screenOcr = {
+  /** Fotograma de un monitor de la sesión. */
+  overlayFrame: (session: string, monitor: number) =>
+    invoke<ScreenOverlayFrame>('screen_overlay_frame', { session, monitor }),
+  /** Reconoce la selección; el backend cierra los overlays y libera la captura al terminar. */
+  run: (session: string, monitor: number, rect: ScreenRect, mode: ScreenOcrMode, action: ScreenOcrAction) =>
+    invoke<ScreenOcrResult>('screen_ocr_run', { session, monitor, rect, mode, action }),
+  /** Cancela la sesión (Esc): cierra overlays y libera la captura. */
+  cancel: (session: string) => invoke<void>('screen_overlay_cancel', { session }),
+  /** Latido: mantiene viva la sesión mientras el overlay está abierto. */
+  touch: (session: string) => invoke<void>('screen_overlay_touch', { session }),
+};

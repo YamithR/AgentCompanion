@@ -123,6 +123,24 @@ const es = {
   'settings.hotkeys.duplicateLocal': 'Ya se usa para «{other}»',
   'settings.hotkeys.reset': 'Restaurar',
 
+  'settings.screenOcr.mode': 'Modo del OCR de pantalla',
+  'settings.screenOcr.modeDesc': 'Rápido usa el OCR de Windows; preciso usa PaddleOCR (más lento, mejor con texto difícil).',
+  'settings.screenOcr.fast': 'Rápido (Windows)',
+  'settings.screenOcr.accurate': 'Preciso (PaddleOCR)',
+
+  'overlay.hint': 'Arrastra para seleccionar. Enter copia el texto; Esc cancela.',
+  'overlay.copy': 'Copiar',
+  'overlay.translate': 'Traducir',
+  'overlay.cancel': 'Cancelar',
+  'overlay.working': 'Reconociendo texto…',
+  'overlay.error.noMonitors': 'No se detectan monitores.',
+  'overlay.error.capture': 'No se pudo capturar la pantalla.',
+  'overlay.error.ocrUnavailable': 'El OCR no está disponible: faltan el motor o los modelos.',
+  'overlay.error.emptyResult': 'No se encontró texto en la zona seleccionada.',
+  'overlay.error.sessionExpired': 'La sesión caducó. Vuelve a lanzar la captura.',
+  'overlay.error.invalidSelection': 'La selección no es válida. Inténtalo de nuevo.',
+  'overlay.error.generic': 'Error inesperado al extraer el texto.',
+
   'settings.clipnotes.root': 'Carpeta de snippets',
   'settings.clipnotes.rootDesc': 'Carpeta raíz cuyos archivos de texto se muestran en ClipNotes.',
   'settings.clipnotes.pick': 'Elegir la carpeta de snippets',
@@ -531,6 +549,24 @@ const en: Record<MessageKey, string> = {
   'settings.hotkeys.duplicateLocal': 'Already used for “{other}”',
   'settings.hotkeys.reset': 'Reset',
 
+  'settings.screenOcr.mode': 'Screen OCR mode',
+  'settings.screenOcr.modeDesc': 'Fast uses the Windows OCR; accurate uses PaddleOCR (slower, better with hard text).',
+  'settings.screenOcr.fast': 'Fast (Windows)',
+  'settings.screenOcr.accurate': 'Accurate (PaddleOCR)',
+
+  'overlay.hint': 'Drag to select. Enter copies the text; Esc cancels.',
+  'overlay.copy': 'Copy',
+  'overlay.translate': 'Translate',
+  'overlay.cancel': 'Cancel',
+  'overlay.working': 'Recognizing text…',
+  'overlay.error.noMonitors': 'No monitors detected.',
+  'overlay.error.capture': 'The screen could not be captured.',
+  'overlay.error.ocrUnavailable': 'OCR is unavailable: the engine or models are missing.',
+  'overlay.error.emptyResult': 'No text was found in the selected area.',
+  'overlay.error.sessionExpired': 'The session expired. Start the capture again.',
+  'overlay.error.invalidSelection': 'The selection is not valid. Try again.',
+  'overlay.error.generic': 'Unexpected error while extracting the text.',
+
   'settings.clipnotes.root': 'Snippets folder',
   'settings.clipnotes.rootDesc': 'Root folder whose text files are listed in ClipNotes.',
   'settings.clipnotes.pick': 'Choose the snippets folder',
@@ -842,6 +878,13 @@ export function t(key: MessageKey, vars?: Record<string, string | number>): stri
   const text = catalogs[i18n.lang][key] ?? es[key] ?? key;
   if (!vars) return text;
   return text.replace(/\{(\w+)\}/g, (m, name: string) => (name in vars ? String(vars[name]) : m));
+}
+
+/** Texto de un `ScreenOcrError` (clave `kind` en camelCase). Lo desconocido cae al genérico. */
+export function screenOcrErrorText(e: unknown): string {
+  const kind = typeof e === 'object' && e !== null ? (e as { kind?: unknown }).kind : undefined;
+  const known = ['noMonitors', 'capture', 'ocrUnavailable', 'emptyResult', 'sessionExpired', 'invalidSelection'];
+  return t(known.includes(kind as string) ? (`overlay.error.${kind as string}` as MessageKey) : 'overlay.error.generic');
 }
 
 export function hotkeyActionLabel(a: HotkeyAction): string {

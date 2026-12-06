@@ -8,6 +8,7 @@ pub mod commands;
 pub mod converter;
 pub mod hotkeys;
 pub mod offline;
+pub mod screen_ocr;
 pub mod state;
 pub mod system;
 pub mod translator;
@@ -46,7 +47,7 @@ fn on_hotkey(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
         HotkeyAction::ClipNotes => windows::toggle_clipnotes(app),
         HotkeyAction::Translator => translator::toggle(app),
         HotkeyAction::TranslateSelection => translator::translate_selection(app),
-        HotkeyAction::ScreenOcr => tracing::info!("extractor de pantalla: disponible en una versión futura"),
+        HotkeyAction::ScreenOcr => screen_ocr::start(app),
         HotkeyAction::Converter => windows::show(app, WindowKind::Converter),
     }
 }
@@ -90,6 +91,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Antes de precrear ventanas: la del traductor lee su tamaño de este estado.
     translator::init(&handle);
     converter::init(&handle);
+    screen_ocr::init(&handle);
     tray::create(&handle)?;
     windows::precreate(&handle);
     commands::register_startup_hotkeys(&handle);
@@ -206,6 +208,10 @@ pub fn run() {
             converter::converter_pick_files,
             converter::converter_read_output,
             converter::converter_open_output_dir,
+            screen_ocr::screen_overlay_frame,
+            screen_ocr::screen_ocr_run,
+            screen_ocr::screen_overlay_cancel,
+            screen_ocr::screen_overlay_touch,
         ])
         .setup(setup)
         .on_window_event(windows::on_window_event)
@@ -226,6 +232,7 @@ pub fn run() {
             tracing::info!("AgentCompanion terminando");
             translator::shutdown(app);
             converter::shutdown(app);
+            screen_ocr::shutdown(app);
             if let Ok(mut g) = LOG_GUARD.lock() {
                 g.take();
             }

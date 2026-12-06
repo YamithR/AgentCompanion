@@ -362,7 +362,8 @@
   function applySelection(p: SelectionPayload | null) {
     if (!p) return;
     historyOpen = false;
-    if (p.kind === 'captured') {
+    // 'captured' (selección del sistema) y 'text' (OCR de pantalla) traducen el texto recibido.
+    if (p.kind !== 'failed') {
       stopPending();
       notice = null;
       // «Traducir la selección» usa siempre los idiomas por defecto de Configuración (detectar, por

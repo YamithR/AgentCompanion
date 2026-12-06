@@ -73,13 +73,7 @@ fn build_menu(app: &AppHandle, lang: UiLanguage) -> tauri::Result<Menu<Wry>> {
                 Some(HotkeyAction::Translator),
             )?,
             &item(ids::CONVERTER, Key::TrayConverter, true, Some(HotkeyAction::Converter))?,
-            // Extractor de pantalla: fase 6 (el ítem se muestra deshabilitado con su atajo).
-            &item(
-                ids::SCREEN_OCR,
-                Key::TrayScreenOcr,
-                false,
-                Some(HotkeyAction::ScreenOcr),
-            )?,
+            &item(ids::SCREEN_OCR, Key::TrayScreenOcr, true, Some(HotkeyAction::ScreenOcr))?,
             &PredefinedMenuItem::separator(app)?,
             &item(ids::SETTINGS, Key::TraySettings, true, None)?,
             &item(ids::ABOUT, Key::TrayAbout, true, None)?,
@@ -94,7 +88,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         ids::CLIPNOTES => windows::show(app, WindowKind::ClipNotes),
         ids::TRANSLATOR => windows::show(app, WindowKind::Translator),
         ids::CONVERTER => windows::show(app, WindowKind::Converter),
-        ids::SCREEN_OCR => tracing::info!("extractor de pantalla: disponible en una versión futura"),
+        ids::SCREEN_OCR => crate::screen_ocr::start(app),
         ids::SETTINGS => windows::show(app, WindowKind::Settings),
         ids::ABOUT => windows::show(app, WindowKind::About),
         ids::QUIT => {

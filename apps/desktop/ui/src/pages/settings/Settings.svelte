@@ -388,6 +388,18 @@
             </div>
           {/each}
         </div>
+        <div class="card">
+          <div class="row">
+            <div class="label">
+              <div>{t('settings.screenOcr.mode')}</div>
+              <div class="desc">{t('settings.screenOcr.modeDesc')}</div>
+            </div>
+            <select bind:value={draft.screenOcr.mode}>
+              <option value="fast">{t('settings.screenOcr.fast')}</option>
+              <option value="accurate">{t('settings.screenOcr.accurate')}</option>
+            </select>
+          </div>
+        </div>
       {:else if tab === 'clipnotes'}
         <div class="card">
           <div class="row">
