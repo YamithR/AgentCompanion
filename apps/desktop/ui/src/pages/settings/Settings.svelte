@@ -6,15 +6,11 @@
   import Toggle from '../../lib/Toggle.svelte';
   import {
     api,
-    isSecretError,
     isTranslateFailure,
     onSettingsChanged,
     onWorkerStatus,
     translator,
-    translatorKeys,
     type EngineId,
-    type KeyStatus,
-    type KeyedEngine,
     type WorkerInfo,
     SETTINGS_OPEN_TAB,
     type AppInfo,
@@ -105,59 +101,14 @@
     [hotkeyStatus, startupFailures] = await api.getHotkeyStatus();
   }
 
-  // Claves de los motores online: van directas al Administrador de credenciales (no al borrador).
-  // La clave escrita nunca se vuelve a mostrar: tras guardar (o fallar) el campo se vacía.
-  const keyedEngines: KeyedEngine[] = ['deepl', 'azure'];
-  let keyStatus = $state<KeyStatus>({ deepl: false, azure: false });
-  let keyInput = $state<Record<KeyedEngine, string>>({ deepl: '', azure: '' });
-  let keyBusy = $state(false);
-  let keyMessage = $state<Partial<Record<KeyedEngine, { ok: boolean; text: string }>>>({});
-
-  function secretErrorText(e: unknown): string {
-    if (!isSecretError(e)) return String(e);
-    return e.kind === 'store'
-      ? t('settings.translator.apiKey.err.store', { detail: e.detail })
-      : t(`settings.translator.apiKey.err.${e.kind}` as MessageKey);
-  }
-
-  async function saveKey(engine: KeyedEngine) {
-    if (!keyInput[engine].trim() || keyBusy) return;
-    keyBusy = true;
-    keyMessage[engine] = undefined;
-    try {
-      keyStatus = await translatorKeys.set(engine, keyInput[engine]);
-      keyMessage[engine] = { ok: true, text: t('settings.translator.apiKey.done') };
-    } catch (e) {
-      keyMessage[engine] = { ok: false, text: secretErrorText(e) };
-    } finally {
-      keyInput[engine] = ''; // nunca se deja la clave en memoria de la UI
-      keyBusy = false;
-    }
-  }
-
-  async function clearKey(engine: KeyedEngine) {
-    if (keyBusy) return;
-    keyBusy = true;
-    keyMessage[engine] = undefined;
-    try {
-      keyStatus = await translatorKeys.clear(engine);
-      keyMessage[engine] = { ok: true, text: t('settings.translator.apiKey.removed') };
-    } catch (e) {
-      keyMessage[engine] = { ok: false, text: secretErrorText(e) };
-    } finally {
-      keyBusy = false;
-    }
-  }
-
-  // «Probar»: traduce una frase corta con el motor (los online usan la clave guardada).
+  // «Probar»: traduce una frase corta con el motor sin conexión (el de Google no tiene botón).
   let tests = $state<Partial<Record<EngineId, { state: 'running' | 'ok' | 'error'; text: string }>>>({});
 
   async function testEngine(engine: EngineId) {
     if (tests[engine]?.state === 'running') return;
     tests[engine] = { state: 'running', text: t('settings.translator.test.running') };
     try {
-      const region = engine === 'azure' ? draft?.translator.azureRegion : undefined;
-      const r = await translator.testEngine(engine, region);
+      const r = await translator.testEngine(engine);
       tests[engine] = { state: 'ok', text: t('settings.translator.test.ok', { ms: r.elapsedMs, sample: r.sample }) };
     } catch (e) {
       const reason = isTranslateFailure(e) ? translateFailureText(e) : String(e);
@@ -235,10 +186,6 @@
   onMount(() => {
     let unlisten: (() => void) | undefined;
     (async () => {
-      translatorKeys
-        .status()
-        .then((k) => (keyStatus = k))
-        .catch(() => {});
       translator
         .workerStatus()
         .then((w) => (worker = w))
@@ -536,70 +483,28 @@
         <div class="card">
           <div class="row">
             <div class="label">
-              <div>{t('settings.translator.engine')}</div>
-              <div class="desc">{t('settings.translator.engineDesc')}</div>
+              <div>{t('settings.translator.engine.current')}</div>
+              <div class="desc">{t('settings.translator.engine.currentDesc')}</div>
             </div>
-            <select bind:value={draft.translator.onlineEngine}>
-              <option value="none">{t('settings.translator.engine.none')}</option>
-              <option value="deepl">{t('settings.translator.engine.deepl')}</option>
-              <option value="azure">{t('settings.translator.engine.azure')}</option>
-            </select>
           </div>
-          {#if draft.translator.onlineEngine === 'azure'}
-            <div class="row">
-              <div class="label">{t('settings.translator.azureRegion')}</div>
-              <input type="text" placeholder="westeurope" bind:value={draft.translator.azureRegion} />
-            </div>
-          {/if}
-        </div>
-
-        <div class="card">
           <div class="row">
             <div class="label">
-              <div>{t('settings.translator.keys')}</div>
-              <div class="desc">{t('settings.translator.apiKeyDesc')}</div>
+              <div>{t('settings.translator.offlineOnly')}</div>
+              <div class="desc">{t('settings.translator.offlineOnlyDesc')}</div>
             </div>
-          </div>
-          {#each keyedEngines as engine (engine)}
-            {@const msg = keyMessage[engine]}
-            {@const test = tests[engine]}
-            <div class="row key-row">
-              <div class="label">
-                <div>{t(`settings.translator.key.${engine}` as MessageKey)}</div>
-                <div class="desc" class:key-ok={keyStatus[engine]}>
-                  {keyStatus[engine] ? t('settings.translator.apiKey.saved') : t('settings.translator.apiKey.missing')}
-                </div>
-                {#if msg}<div class="desc" class:key-ok={msg.ok} class:key-err={!msg.ok} role="status">{msg.text}</div>{/if}
-                {#if test}
-                  <div class="desc" class:key-ok={test.state === 'ok'} class:key-err={test.state === 'error'} role="status">
-                    {test.text}
-                  </div>
-                {/if}
-              </div>
+            <label class="toggle" title={t('settings.translator.offlineOnly')}>
               <input
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder={t('settings.translator.apiKey.placeholder')}
-                aria-label={t(`settings.translator.key.${engine}` as MessageKey)}
-                bind:value={keyInput[engine]}
-                onkeydown={(e) => e.key === 'Enter' && saveKey(engine)}
+                type="checkbox"
+                role="switch"
+                aria-label={t('settings.translator.offlineOnly')}
+                checked={draft.translator.onlineEngine === 'none'}
+                onchange={(e) => {
+                  if (draft) draft.translator.onlineEngine = e.currentTarget.checked ? 'none' : 'gtx';
+                }}
               />
-              <button disabled={keyBusy || !keyInput[engine].trim()} onclick={() => saveKey(engine)}>
-                {t('common.save')}
-              </button>
-              <button class="ghost" disabled={keyBusy || !keyStatus[engine]} onclick={() => clearKey(engine)}>
-                {t('settings.translator.apiKey.remove')}
-              </button>
-              <button
-                class="ghost"
-                disabled={!keyStatus[engine] || test?.state === 'running'}
-                onclick={() => testEngine(engine)}
-              >
-                {t('settings.translator.key.test')}
-              </button>
-            </div>
-          {/each}
+              <span></span>
+            </label>
+          </div>
         </div>
 
         <div class="card">
@@ -679,15 +584,17 @@
             <div class="label">
               <div>{t('settings.converter.ocr')}</div>
               <div class="desc">{t('settings.converter.ocrDesc')}</div>
+              <div class="desc">{t('settings.converter.ocrSoon')}</div>
             </div>
-            <Toggle bind:checked={draft.converter.ocrEnabled} label={t('settings.converter.ocr')} />
+            <Toggle checked={false} label={t('settings.converter.ocr')} disabled />
           </div>
           <div class="row">
             <div class="label">
               <div>{t('settings.converter.ocrImages')}</div>
               <div class="desc">{t('settings.converter.ocrImagesDesc')}</div>
+              <div class="desc">{t('settings.converter.ocrSoon')}</div>
             </div>
-            <Toggle bind:checked={draft.converter.ocrEmbeddedImages} label={t('settings.converter.ocrImages')} />
+            <Toggle checked={false} label={t('settings.converter.ocrImages')} disabled />
           </div>
           <div class="row">
             <div class="label">{t('settings.converter.recursive')}</div>
@@ -733,19 +640,6 @@
   }
   .key-err {
     color: var(--danger, #c62828);
-  }
-  input[type='password'] {
-    font: inherit;
-    color: var(--text);
-    background: var(--bg-elev-2);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius);
-    padding: 5px 10px;
-    min-height: 32px;
-  }
-  .key-row input[type='password'] {
-    width: 180px;
-    min-width: 0;
   }
   .terms-row {
     align-items: flex-start;

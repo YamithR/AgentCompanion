@@ -119,6 +119,19 @@
     return { generation: gen, kind: 'internal', code: 'internal', retryAfterS: null, detail: String(e) };
   }
 
+  /** Cierra el aviso de cambio de motor (migración) y guarda la preferencia. */
+  async function dismissOnlineNotice() {
+    if (!settings) return;
+    const next = $state.snapshot(settings) as Settings;
+    next.translator.onlineNoticePending = false;
+    try {
+      const out = await api.saveSettings(next);
+      settings = out.settings;
+    } catch (e) {
+      console.error('save_settings', e);
+    }
+  }
+
   function finish(gen: number) {
     if (pendingGen === gen) pendingGen = null;
     clearTimeout(watchdog);
@@ -152,6 +165,8 @@
     watchdog = setTimeout(() => {
       if (latestGen === gen && pendingGen === gen) {
         pendingGen = null;
+        // Se descarta la petición: una respuesta tardía no puede mostrarse junto al aviso de tiempo agotado.
+        latestGen = null;
         error = { generation: gen, kind: 'timeout', code: 'timeout', retryAfterS: null, detail: null };
       }
     }, WATCHDOG_MS);
@@ -526,6 +541,12 @@
     <button onclick={copy} disabled={!output}>{t('translator.copy')}</button>
   </div>
 
+  {#if settings?.translator.onlineNoticePending}
+    <div class="banner warn msg online-notice" role="status">
+      <span>{t('translator.onlineNotice')}</span>
+      <button class="small" onclick={dismissOnlineNotice}>{t('translator.onlineNotice.dismiss')}</button>
+    </div>
+  {/if}
   {#if notice}
     <div class="banner warn msg" role="status">{notice}</div>
   {/if}

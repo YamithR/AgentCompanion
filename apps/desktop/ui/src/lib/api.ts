@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type UiLanguage = 'es' | 'en';
-export type OnlineEngine = 'none' | 'deepl' | 'azure';
+export type OnlineEngine = 'none' | 'gtx';
 export type OutputNaming = 'stemThenFullName' | 'fullName';
 export type ScreenOcrMode = 'fast' | 'accurate';
 export type HotkeyAction = 'clipnotes' | 'translateSelection' | 'translator' | 'screenOcr';
@@ -24,13 +24,14 @@ export interface Settings {
     sourceLang: string;
     targetLang: string;
     onlineEngine: OnlineEngine;
-    azureRegion: string;
     autoCopy: boolean;
     autoTranslate: boolean;
     historySize: number;
     protectedTerms: string[];
     windowWidth: number;
     windowHeight: number;
+    /** Aviso único tras la migración que puso Google como motor en línea (se cierra desde el traductor). */
+    onlineNoticePending: boolean;
   };
   converter: {
     outputDir: string | null;
@@ -250,33 +251,11 @@ export const api = {
   closeCurrentWindow: () => invoke<void>('close_current_window'),
 };
 
-// --- Traductor: claves de los motores online (solo en el Administrador de credenciales) ---
-
-export type KeyedEngine = 'deepl' | 'azure';
-export interface KeyStatus {
-  deepl: boolean;
-  azure: boolean;
-}
-export type SecretError =
-  | { kind: 'noKeyForEngine' }
-  | { kind: 'invalidKey' }
-  | { kind: 'store'; detail: string };
-
-export function isSecretError(e: unknown): e is SecretError {
-  return typeof e === 'object' && e !== null && 'kind' in e;
-}
-
-export const translatorKeys = {
-  status: () => invoke<KeyStatus>('translator_key_status'),
-  set: (engine: KeyedEngine, key: string) => invoke<KeyStatus>('translator_set_key', { engine, key }),
-  clear: (engine: KeyedEngine) => invoke<KeyStatus>('translator_clear_key', { engine }),
-};
-
 // --- Traductor (espejo de src-tauri/src/translator.rs y ac_translate) ---
 
 export type Lang = 'es' | 'en';
 export type SourceLang = 'auto' | Lang;
-export type EngineId = 'offline' | 'deepl' | 'azure';
+export type EngineId = 'offline' | 'gtx';
 
 /** `TranslateError` serializado (`{kind, detail}`). */
 export interface TranslateErrorJson {
@@ -292,7 +271,7 @@ export interface TranslateResult {
   engine: EngineId;
   /** Motor online que falló antes de caer al offline, con su error. */
   fellBackFrom: [EngineId, TranslateErrorJson] | null;
-  /** Códigos de aviso (`placeholderLost:1`, `onlineFallback:deepl:timeout`…). */
+  /** Códigos de aviso (`placeholderLost:1`, `onlineFallback:gtx:timeout`…). */
   warnings: string[];
   /** Avisos ya traducidos al idioma de la UI (mismo orden que `warnings`). */
   warningTexts: string[];
@@ -306,13 +285,12 @@ export type FailureKind =
   | 'timeout'
   | 'rateLimited'
   | 'quota'
-  | 'auth'
+  | 'blocked'
   | 'offlineUnavailable'
   | 'workerDisabled'
   | 'worker'
   | 'serviceUnavailable'
   | 'badResponse'
-  | 'noKey'
   | 'tooLong'
   | 'internal';
 
@@ -387,7 +365,7 @@ export const translator = {
   cancel: () => invoke<void>('translate_cancel'),
   history: (n: number) => invoke<HistoryEntry[]>('translator_history', { n }),
   clearHistory: () => invoke<void>('translator_history_clear'),
-  testEngine: (engine: EngineId, region?: string) => invoke<EngineTest>('translator_test_engine', { engine, region }),
+  testEngine: (engine: EngineId) => invoke<EngineTest>('translator_test_engine', { engine }),
   workerStatus: () => invoke<WorkerInfo>('translator_worker_status'),
   /** «Reiniciar motor offline»: rearma el worker deshabilitado (circuit breaker / exe ausente). */
   resetWorker: () => invoke<WorkerInfo>('translator_worker_reset'),
@@ -400,4 +378,98 @@ export function onWorkerStatus(cb: (w: WorkerInfo) => void): Promise<UnlistenFn>
 
 export function onSettingsChanged(cb: (s: Settings) => void): Promise<UnlistenFn> {
   return listen<Settings>(SETTINGS_CHANGED, (e) => cb(e.payload));
+}
+
+// --- Convertidor (espejo de src-tauri/src/converter.rs y ac_convert) ---
+
+export type ConvertState = 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+
+/** `FileReport` de ac_convert (camelCase). */
+export interface ConvertReport {
+  warnings: string[];
+  emptyOutput: boolean;
+  imagesFound: number;
+  pagesWithoutText: number[];
+}
+
+/** `ConvertError` serializado (`{kind, detail}`). */
+export type ConvertError =
+  | { kind: 'unsupported'; detail: string }
+  | { kind: 'tooLarge' }
+  | { kind: 'corrupt'; detail: string }
+  | { kind: 'limit'; detail: string }
+  | { kind: 'encrypted' }
+  | { kind: 'io'; detail: string }
+  | { kind: 'cancelled' };
+
+/** Evento `converter-progress`. `index` identifica el archivo dentro del trabajo. */
+export interface ConvertProgress {
+  job: number;
+  index: number;
+  file: string;
+  state: ConvertState;
+  output: string | null;
+  report: ConvertReport | null;
+  error: ConvertError | null;
+  reason: string | null;
+}
+
+export interface ConverterInfo {
+  settings: Settings['converter'];
+  extensions: string[];
+  workerStatus: WorkerStatus;
+  workerExeFound: boolean;
+  ocrAvailable: boolean;
+}
+
+export interface ConvertStartOptions {
+  recursive: boolean;
+  overwrite: boolean;
+  outputDir: string | null;
+  naming: OutputNaming;
+}
+
+export interface ConvertPreview {
+  text: string;
+  truncated: boolean;
+  size: number;
+}
+
+/** Avisos de un trabajo: archivos o entradas que no entraron en la cola (evento converter-job-notice). */
+export interface ConvertNotice {
+  job: number;
+  omittedFiles: number;
+  omittedSkipped: number;
+  entriesTruncated: boolean;
+  /** Límites del backend (para el texto del aviso). */
+  maxFiles: number;
+  maxEntries: number;
+}
+
+export const CONVERTER_PROGRESS = 'converter-progress';
+export const CONVERTER_JOB_DONE = 'converter-job-done';
+export const CONVERTER_JOB_NOTICE = 'converter-job-notice';
+
+export const converter = {
+  state: () => invoke<ConverterInfo>('converter_state'),
+  start: (paths: string[], options: ConvertStartOptions) =>
+    invoke<number>('converter_start', { paths, options }),
+  cancel: (job: number) => invoke<void>('converter_cancel', { job }),
+  retry: (job: number, file: string) => invoke<number>('converter_retry', { job, file }),
+  pickFiles: (title?: string, filterLabel?: string) =>
+    invoke<string[] | null>('converter_pick_files', { title, filterLabel }),
+  readOutput: (path: string) => invoke<ConvertPreview>('converter_read_output', { path }),
+  openOutputDir: (path: string) => invoke<void>('converter_open_output_dir', { path }),
+};
+
+export function onConvertProgress(cb: (p: ConvertProgress) => void): Promise<UnlistenFn> {
+  return listen<ConvertProgress>(CONVERTER_PROGRESS, (e) => cb(e.payload));
+}
+
+export function onConvertJobDone(cb: (job: number) => void): Promise<UnlistenFn> {
+  return listen<{ job: number }>(CONVERTER_JOB_DONE, (e) => cb(e.payload.job));
+}
+
+export function onConvertJobNotice(cb: (n: ConvertNotice) => void): Promise<UnlistenFn> {
+  return listen<ConvertNotice>(CONVERTER_JOB_NOTICE, (e) => cb(e.payload));
 }
