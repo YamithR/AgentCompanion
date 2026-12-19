@@ -482,6 +482,37 @@ fn json_keeps_key_order_and_number_text() {
     assert!(out.report.warnings.is_empty());
 }
 
+/// Un JSON hostil no debe tumbar el proceso por desbordamiento de pila (el convertidor corre
+/// dentro de la app de bandeja). Con `cargo test --workspace` se unifican las features de
+/// serde_json igual que en la app (Tauri activa `raw_value`).
+#[test]
+fn json_deep_nesting_is_rejected_not_overflowed() {
+    let d = dir();
+    let depth = 200_000;
+    let text = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let path = write_file(d.path(), "profundo.json", text.as_bytes());
+    assert!(
+        convert(&path).is_err(),
+        "un anidamiento de {depth} niveles debe rechazarse"
+    );
+}
+
+/// RUSTSEC-2026-0650: el marcador privado de RawValue saltaba el límite de anidamiento.
+#[test]
+fn json_raw_value_marker_does_not_overflow_stack() {
+    let mut nested = "1".to_string();
+    for _ in 0..120 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    let d = dir();
+    let path = write_file(d.path(), "rawvalue.json", nested.as_bytes());
+    // Puede convertirse o rechazarse; lo que no puede es abortar el proceso.
+    let _ = convert(&path);
+}
+
 #[test]
 fn json_duplicate_keys_warn() {
     let d = dir();

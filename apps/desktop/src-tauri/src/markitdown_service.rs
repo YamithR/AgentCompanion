@@ -200,7 +200,9 @@ mod tests {
         let client = ac_markitdown::Client::new(&endpoint).unwrap();
         client.probe().expect("responde a /health");
         // Con MarkItDown real sale «# Hola»; con el módulo falso de las pruebas, «# ext=.html…».
-        let md = client.convert(b"<html><body><h1>Hola</h1></body></html>", "html").expect("convierte");
+        let md = client
+            .convert(b"<html><body><h1>Hola</h1></body></html>", "html")
+            .expect("convierte");
         assert!(md.contains("# "), "{md}");
         // Segunda llamada: reutiliza el mismo proceso.
         assert_eq!(ensure_local(START_TIMEOUT).as_deref(), Some(endpoint.as_str()));
