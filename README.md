@@ -4,9 +4,23 @@
   <img src="apps/desktop/ui/public/brand/agentcompanion-banner.png" alt="AgentCompanion" width="900" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/YamithR/AgentCompanion/releases"><img alt="Versión" src="https://img.shields.io/github/v/release/YamithR/AgentCompanion?include_prereleases&label=versi%C3%B3n" /></a>
+  <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows" />
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-B7410E?logo=rust" />
+  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri" />
+  <img alt="Svelte 5" src="https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte" />
+  <img alt="Licencia MIT" src="https://img.shields.io/badge/licencia-MIT-green" />
+</p>
+
+<p align="center">
+  <img src="docs/media/heel.png" alt="Escora por manómetro" width="49%" />
+  <img src="docs/media/converter.png" alt="Convertidor a Markdown" width="49%" />
+</p>
+
 Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo PowerToys), pensada para el trabajo diario de un **agente marítimo**. Une en una sola aplicación Rust tres herramientas que antes iban por separado y les añade OCR local y traducción offline.
 
-> **English summary.** AgentCompanion is a Windows tray suite written in Rust (Tauri 2 + Svelte) for a maritime shipping agent. It bundles four modules: a **ClipNotes** snippet launcher, a **document → Markdown converter** (native text today; fully local OCR with PaddleOCR PP-OCRv6 via ONNX Runtime and pdfium comes in 0.4.0), a **hybrid translator** (online Google by default with no keys, offline OPUS-MT/CTranslate2 as fallback) and a **screen-region OCR** extractor. It ships as a per-machine **MSI that works offline**, with a Spanish/English UI. Heavy native code (ONNX Runtime, pdfium, CTranslate2) runs in separate `ac-worker` processes so the tray app stays small and crash-isolated. Build: `cargo xtask fetch` → `cargo xtask build-worker --release` → `cd apps/desktop/ui && npm ci` → `npm run tauri build`. License: MIT; all dependencies are permissive (see `docs/model-licenses.md`).
+> **English summary.** AgentCompanion is a Windows tray suite written in Rust (Tauri 2 + Svelte 5) for a maritime shipping agent. It bundles six tools: a **ClipNotes** snippet launcher, a **hybrid translator** (online Google with no keys, offline OPUS-MT/CTranslate2 fallback), a **document → Markdown converter** (native readers plus local PaddleOCR via ONNX Runtime and pdfium, with optional [MarkItDown](https://github.com/microsoft/markitdown) as the primary engine), a **screen-region OCR** extractor, a **U-tube manometer heel calculator** and a **loading ETC calculator**. It ships as a per-machine **MSI that works offline**; the installer lets you pick which tools to install and can set up a local MarkItDown service. Spanish/English UI. Heavy native code runs in separate `ac-worker` processes so the tray app stays small and crash-isolated. Build: `cargo xtask fetch` → `cargo xtask build-worker --release` → `cd apps/desktop/ui && npm ci` → `npm run tauri build`. License: MIT; all dependencies are permissive (see `docs/model-licenses.md`).
 
 ## Módulos
 
@@ -14,7 +28,7 @@ Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo
 |---|---|---|
 | **ClipNotes** | Lanzador de snippets: carpeta de notas (`.txt`, `.md` y las extensiones que configure), búsqueda instantánea por nombre y contenido, clic = copiar al portapapeles, crear/editar/renombrar/eliminar (a la Papelera). | `Ctrl+Alt+N` |
 | **Traductor** | Español ↔ inglés. Online por defecto con Google (sin claves ni configuración), con caída automática al motor offline (OPUS-MT sobre CTranslate2). Traduce también el texto seleccionado en cualquier app. | `Ctrl+Alt+T` (selección), `Ctrl+Alt+Shift+T` (ventana) |
-| **Convertidor a Markdown** | PDF con capa de texto, DOCX, PPTX, XLSX/XLS/ODS, HTML, CSV, TXT, JSON, XML, EML y MSG → Markdown, en cola y sin red. OCR local (PDF escaneados e imágenes) en 0.4.0. | `Ctrl+Alt+C` |
+| **Convertidor a Markdown** | PDF con capa de texto, DOCX, PPTX, XLSX/XLS/ODS, HTML, CSV, TXT, JSON, XML, EML y MSG → Markdown, en cola y sin red, con OCR local para PDF escaneados e imágenes. Usa [MarkItDown](https://github.com/microsoft/markitdown) como motor principal si está disponible. | `Ctrl+Alt+C` |
 | **Extractor de pantalla** | Selección de una región de pantalla → OCR → portapapeles (opción "traducir"). | `Ctrl+Alt+O` |
 | **Escora por manómetro** | Escora (inclinación transversal) a partir de las lecturas de babor y estribor de un manómetro de tubo en U. Dibujo animado del buque, transportador, grados, tangente y radianes. Expresiones en los campos (`40000+10000`). | `Ctrl+Alt+H` |
 | **Calculadora ETC** | Tiempo estimado de finalización de carga, con intermedio, desatraque e inspección subacuática. Todas las constantes del cálculo son configurables (duración del paso, tiempo muerto base, pasos descontados hasta el intermedio, horas de desatraque e inspección) y pueden guardarse como predeterminados. | `Ctrl+Alt+E` |
@@ -22,6 +36,57 @@ Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo
 El cálculo de ambas herramientas vive en el crate `ac-marine` (puro, con pruebas), y la interfaz solo lo muestra.
 
 Todo funciona **sin internet**; el Traductor usa Google en línea cuando hay conexión y el motor offline como respaldo (ver *Uso del Traductor*). La interfaz está en **español e inglés**.
+
+## Capturas
+
+Todas las ventanas usan el tema oscuro de Windows 11. ClipNotes, el Traductor, la Escora y la ETC son ventanas emergentes sin marco que aparecen con su atajo y se ocultan al perder el foco (salvo que se fijen con la chincheta).
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/heel.png" alt="Escora: vista del buque" /><br /><sub><b>Escora por manómetro</b>: dibujo del buque escorado, transportador y resultado en grados, minutos y tangente.</sub></td>
+    <td width="50%"><img src="docs/media/heel-gauge.png" alt="Escora: vista del manómetro" /><br /><sub><b>Vista del manómetro</b>: niveles de babor y estribor en el tubo en U, con la distancia entre tubos.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/media/etc.png" alt="Calculadora ETC" /><br /><sub><b>Calculadora ETC</b>: hora estimada de fin de carga y cronología de intermedio, desatraque e inspección subacuática.</sub></td>
+    <td><img src="docs/media/converter.png" alt="Convertidor a Markdown" /><br /><sub><b>Convertidor a Markdown</b>: cola de archivos con el motor usado en cada uno (MarkItDown u offline) y el OCR aplicado.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/media/translator.png" alt="Traductor" /><br /><sub><b>Traductor</b>: detección del idioma, motor en línea con respaldo offline.</sub></td>
+    <td><img src="docs/media/clipnotes.png" alt="ClipNotes" width="60%" /><br /><sub><b>ClipNotes</b>: búsqueda por nombre y contenido, sin distinguir tildes.</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/media/settings.png" alt="Configuración, pestaña Herramientas" /><br /><sub><b>Configuración</b>: cada herramienta se activa o desactiva y tiene su propia pestaña de ajustes.</sub></td>
+  </tr>
+</table>
+
+<sub>Capturas generadas con datos de ejemplo.</sub>
+
+## Cómo funciona
+
+```mermaid
+flowchart LR
+    subgraph App["agentcompanion.exe · bandeja (Tauri 2 + WebView2)"]
+        UI["Ventanas Svelte 5<br/>ClipNotes · Traductor · Convertidor<br/>Escora · ETC · Configuración"]
+        Core["Rust: atajos, bandeja,<br/>ajustes, ac-marine, ac-convert"]
+        UI <--> Core
+    end
+    Core -- "JSONL stdin/stdout" --> OCR["ac-worker --role ocr<br/>pdfium + ONNX Runtime<br/>PaddleOCR PP-OCRv6"]
+    Core -- "JSONL stdin/stdout" --> MT["ac-worker --role mt<br/>CTranslate2 · OPUS-MT"]
+    Core -- "HTTP 127.0.0.1" --> MD["Servicio MarkItDown local<br/>Python 3.12 (opcional)"]
+    Core -. "HTTPS, opcional" .-> G["Google Translate"]
+```
+
+- El proceso de bandeja no carga código nativo pesado: el OCR, el PDF y la traducción offline corren en procesos `ac-worker` aparte, que se arrancan al usarlos y se cierran solos tras un rato sin uso. Si uno falla, la app sigue funcionando.
+- El servicio MarkItDown local solo se arranca cuando el Convertidor lo necesita, escucha únicamente en `127.0.0.1` y se cierra con la app. Si no está o no responde, el convertidor usa su motor offline.
+- Los cálculos de Escora y ETC viven en el crate `ac-marine`, sin interfaz y con pruebas.
+
+## Instalación
+
+1. Descargue `AgentCompanion_<versión>_x64_es-ES.msi` (o `en-US`) desde [Releases](https://github.com/YamithR/AgentCompanion/releases/latest) y ejecútelo.
+2. En **Personalizar**, elija las herramientas que quiere instalar. La opción **Servicio MarkItDown** (dentro de Convertidor) descarga Python 3.12 y MarkItDown durante la instalación, así que necesita internet; sin conexión la instalación termina igual y el convertidor usa su motor offline. Si falla, el motivo queda en `%ProgramData%\AgentCompanion\markitdown\setup.log`.
+3. AgentCompanion queda en la bandeja del sistema. El arranque con Windows se activa en *Configuración → General*. Las herramientas se pueden activar o desactivar después en *Configuración → Herramientas*.
+
+El MSI no está firmado todavía, así que Windows SmartScreen puede pedir confirmación (*Más información → Ejecutar de todas formas*).
 
 ## Estado y hoja de ruta
 
@@ -33,8 +98,9 @@ Cada fase termina con un MSI instalable.
 | 2 | ClipNotes con paridad completa + correcciones, búsqueda y CRUD, migración de la config antigua; diagnóstico y logs (ORT silenciado). | 0.1.1 | Hecha (pendiente de prueba manual sobre la instalación) |
 | 3 | Traductor: motores online con cadena, timeout y *generation id*; motor offline en worker (CTranslate2); términos protegidos; historial; captura de selección. | 0.2.0 | Hecha (gates y pruebas en vivo; falta prueba manual de la matriz de apps y de la actualización 0.1.1 → 0.2.0) |
 | 4 | Convertidor con texto nativo (PDF con capa de texto, Office, HTML, correo…), normalizador, cola, límites de seguridad. | 0.3.0 / 0.3.1 | Hecha en código y verificada en la app debug; falta prueba manual del MSI y el corpus dorado. 0.3.1 añade el atajo `Ctrl+Alt+C`, el aviso de archivos de más de 70 MiB y la confirmación al sobrescribir |
-| 5 | OCR: PaddleEngine, páginas escaneadas/mixtas, imágenes embebidas, imágenes sueltas; benchmark de CER antes de congelar modelos. | 0.4.0 | Pendiente |
-| 6 | Extractor de pantalla (overlay por monitor) y firma de código. | 1.0 | Pendiente |
+| 5 | OCR: PaddleEngine, páginas escaneadas/mixtas, imágenes embebidas, imágenes sueltas. | 0.4.0 | Hecha |
+| 6 | Extractor de pantalla (overlay por monitor). Firma de código pendiente. | 0.5.0 / 0.5.1 | Hecha (falta la firma de código) |
+| 6b | Escora por manómetro y Calculadora ETC como ventanas emergentes; MarkItDown como motor principal del convertidor, con servicio local opcional; herramientas a elegir en el instalador y en *Configuración*. | 0.6.0 | Hecha |
 | 7 | Layout/tablas en escaneados, EPUB, DOC/PPT antiguos, adjuntos MSG recursivos, aviso de actualizaciones. | 1.1 | Pendiente |
 
 ## Uso de ClipNotes
@@ -87,7 +153,7 @@ Reglas de datos:
 Abra **Convertidor a Markdown** desde el menú de la bandeja y arrastre archivos o carpetas a la ventana (o use *Elegir archivos* / *Elegir carpeta*). Cada archivo genera un `.md` con el texto del documento; la cola muestra el estado de cada uno.
 
 - **Formatos con texto nativo:** TXT, CSV, JSON, XML, HTML/HTM, DOCX, PPTX, XLSX, XLS, ODS, EML, MSG y PDF **con capa de texto**. Lo que no está en esta lista (por ejemplo, imágenes o `.exe`) se omite con el motivo «Formato no soportado».
-- **Sin OCR en 0.3.0.** Un PDF escaneado o una imagen no producen texto (el chip «Páginas sin texto» lo indica). El OCR local llegará en la versión 0.4.0; en *Configuración → Convertidor* aparece desactivado.
+- **OCR local (desde 0.4.0):** los PDF escaneados, las páginas sin capa de texto y las imágenes sueltas se reconocen en el equipo con PaddleOCR. El OCR de imágenes incrustadas en documentos de Office se activa aparte en la ventana. El informe de cada archivo indica qué páginas salieron de OCR.
 - **Dónde se guarda:** junto al original, o en la carpeta que elija en *Configuración → Convertidor*. Los originales nunca se modifican.
 - **MarkItDown (opcional, servicio propio).** Si en *Configuración → Convertidor* indica la dirección de un servicio con [MarkItDown](https://github.com/microsoft/markitdown) (ver `tools/markitdown-service/`), el convertidor lo usa como motor principal mientras responda. Sin conexión, o si falla con un archivo, usa el motor offline de siempre y lo indica en el informe. El interruptor de *Configuración* y el de la ventana del convertidor lo desactivan. Sin dirección configurada usa el servicio local que instala el MSI (opción «Servicio MarkItDown»: Python 3.12 + MarkItDown en `%ProgramData%\AgentCompanion\markitdown`, preparado con uv durante la instalación); si no está instalado, no se conecta con nada.
 - **Herramientas a elegir.** El instalador muestra un árbol de características: ClipNotes, Traductor, Convertidor (con el servicio MarkItDown opcional), OCR de pantalla, Escora y ETC. Lo elegido se puede cambiar después en *Configuración → Herramientas*; cada herramienta tiene además su pestaña de ajustes. Una herramienta desactivada desaparece de la bandeja y libera su atajo.
@@ -119,6 +185,7 @@ Los DTD de XML (entidades externas) se rechazan y no hay acceso a red. Los docum
 crates/ac-core/          rutas, settings, logging, i18n, importación de la config de ClipNotes
 crates/ac-clipnotes/     biblioteca de notas: listado, lectura/escritura con codificación, búsqueda, CRUD confinado
 crates/ac-convert/       convertidor sin red a Markdown: lectores por formato, modelo Doc, normalizador, límites
+crates/ac-marine/        cálculos de Escora por manómetro y ETC (puros, con pruebas)
 apps/desktop/src-tauri/  app de bandeja (Tauri 2)  — paquete `agentcompanion`
 apps/desktop/ui/         frontend TypeScript + Vite + Svelte 5
 apps/worker/             ac-worker.exe: roles `ocr` y `mt`, CLI `selftest` y `convert`
