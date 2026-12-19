@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permisos de las ventanas de AgentCompanion salvo el traductor. Elegir carpeta y abrir carpetas/URL lo hacen comandos Rust (pick_folder, open_logs_folder, clipnotes_open_in_explorer…), así que ninguna ventana necesita los permisos JS de los plugins opener/dialog.",
-  "windows": ["clipnotes", "converter", "settings", "about", "screen-overlay-*"],
+  "windows": ["clipnotes", "converter", "heel", "etc", "settings", "about", "screen-overlay-*"],
   "permissions": [
     "core:default",
     "core:window:allow-hide",

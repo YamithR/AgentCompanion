@@ -79,11 +79,19 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Setti
             message: "estado de atajos envenenado".into(),
         })?;
         let hotkey_warnings = hk
-            .apply(&mut PluginRegistrar(&app), &new.hotkeys, &previous.hotkeys)
+            .apply(
+                &mut PluginRegistrar(&app),
+                &crate::tools::effective_hotkeys(&new),
+                &crate::tools::effective_hotkeys(&previous),
+            )
             .map_err(|error| SaveError::Hotkey { error })?;
         if let Err(e) = state.store.replace(new.clone()) {
             // Deshacer los atajos para que coincidan con lo que sigue en disco.
-            let _ = hk.apply(&mut PluginRegistrar(&app), &previous.hotkeys, &new.hotkeys);
+            let _ = hk.apply(
+                &mut PluginRegistrar(&app),
+                &crate::tools::effective_hotkeys(&previous),
+                &crate::tools::effective_hotkeys(&new),
+            );
             return Err(SaveError::Io {
                 message: format!("{e:#}"),
             });
@@ -105,15 +113,21 @@ pub fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Setti
     }
     if saved.general.ui_language != previous.general.ui_language {
         windows::apply_titles(&app, saved.general.ui_language);
-        if let Err(e) = tray::rebuild(&app, saved.general.ui_language) {
-            warnings.push(SaveWarning {
-                code: "trayFailed",
-                detail: e.to_string(),
-                action: None,
-                accelerator: None,
-            });
-        }
     }
+    // El menú muestra los atajos y solo las herramientas activas.
+    if (saved.general.ui_language != previous.general.ui_language
+        || saved.hotkeys != previous.hotkeys
+        || saved.tools != previous.tools)
+        && let Err(e) = tray::rebuild(&app, saved.general.ui_language)
+    {
+        warnings.push(SaveWarning {
+            code: "trayFailed",
+            detail: e.to_string(),
+            action: None,
+            accelerator: None,
+        });
+    }
+    crate::tools::apply(&app, &previous.tools, &saved.tools);
     if saved.clipnotes.always_on_top != previous.clipnotes.always_on_top {
         windows::apply_clipnotes_always_on_top(&app, saved.clipnotes.always_on_top);
     }
@@ -365,7 +379,7 @@ pub fn close_current_window(app: AppHandle, window: WebviewWindow) -> Result<(),
 /// Utilidad para el resto del crate: aplica la configuración inicial de atajos.
 pub fn register_startup_hotkeys(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let hotkeys = state.store.get().hotkeys;
+    let hotkeys = crate::tools::effective_hotkeys(&state.store.get());
     let failures = match state.hotkeys.lock() {
         Ok(mut hk) => hk.register_initial(&mut PluginRegistrar(app), &hotkeys),
         Err(_) => return,

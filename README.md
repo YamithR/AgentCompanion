@@ -16,6 +16,10 @@ Suite de utilidades para Windows, residente en la bandeja del sistema (al estilo
 | **Traductor** | Español ↔ inglés. Online por defecto con Google (sin claves ni configuración), con caída automática al motor offline (OPUS-MT sobre CTranslate2). Traduce también el texto seleccionado en cualquier app. | `Ctrl+Alt+T` (selección), `Ctrl+Alt+Shift+T` (ventana) |
 | **Convertidor a Markdown** | PDF con capa de texto, DOCX, PPTX, XLSX/XLS/ODS, HTML, CSV, TXT, JSON, XML, EML y MSG → Markdown, en cola y sin red. OCR local (PDF escaneados e imágenes) en 0.4.0. | `Ctrl+Alt+C` |
 | **Extractor de pantalla** | Selección de una región de pantalla → OCR → portapapeles (opción "traducir"). | `Ctrl+Alt+O` |
+| **Escora por manómetro** | Escora (inclinación transversal) a partir de las lecturas de babor y estribor de un manómetro de tubo en U. Dibujo animado del buque, transportador, grados, tangente y radianes. Expresiones en los campos (`40000+10000`). | `Ctrl+Alt+H` |
+| **Calculadora ETC** | Tiempo estimado de finalización de carga, con intermedio, desatraque e inspección subacuática. Todas las constantes del cálculo son configurables (duración del paso, tiempo muerto base, pasos descontados hasta el intermedio, horas de desatraque e inspección) y pueden guardarse como predeterminados. | `Ctrl+Alt+E` |
+
+El cálculo de ambas herramientas vive en el crate `ac-marine` (puro, con pruebas), y la interfaz solo lo muestra.
 
 Todo funciona **sin internet**; el Traductor usa Google en línea cuando hay conexión y el motor offline como respaldo (ver *Uso del Traductor*). La interfaz está en **español e inglés**.
 
@@ -85,6 +89,8 @@ Abra **Convertidor a Markdown** desde el menú de la bandeja y arrastre archivos
 - **Formatos con texto nativo:** TXT, CSV, JSON, XML, HTML/HTM, DOCX, PPTX, XLSX, XLS, ODS, EML, MSG y PDF **con capa de texto**. Lo que no está en esta lista (por ejemplo, imágenes o `.exe`) se omite con el motivo «Formato no soportado».
 - **Sin OCR en 0.3.0.** Un PDF escaneado o una imagen no producen texto (el chip «Páginas sin texto» lo indica). El OCR local llegará en la versión 0.4.0; en *Configuración → Convertidor* aparece desactivado.
 - **Dónde se guarda:** junto al original, o en la carpeta que elija en *Configuración → Convertidor*. Los originales nunca se modifican.
+- **MarkItDown (opcional, servicio propio).** Si en *Configuración → Convertidor* indica la dirección de un servicio con [MarkItDown](https://github.com/microsoft/markitdown) (ver `tools/markitdown-service/`), el convertidor lo usa como motor principal mientras responda. Sin conexión, o si falla con un archivo, usa el motor offline de siempre y lo indica en el informe. El interruptor de *Configuración* y el de la ventana del convertidor lo desactivan. Sin dirección configurada usa el servicio local que instala el MSI (opción «Servicio MarkItDown»: Python 3.12 + MarkItDown en `%ProgramData%\AgentCompanion\markitdown`, preparado con uv durante la instalación); si no está instalado, no se conecta con nada.
+- **Herramientas a elegir.** El instalador muestra un árbol de características: ClipNotes, Traductor, Convertidor (con el servicio MarkItDown opcional), OCR de pantalla, Escora y ETC. Lo elegido se puede cambiar después en *Configuración → Herramientas*; cada herramienta tiene además su pestaña de ajustes. Una herramienta desactivada desaparece de la bandeja y libera su atajo.
 - **Atajo:** `Ctrl+Alt+C` abre la ventana (igual que el elemento del menú de la bandeja). El atajo se cambia en *Configuración → Atajos*.
 - **Nombres:** `notas.txt` → `notas.md`. Si ya existe, se usa `notas.txt.md` y después `notas.txt-2.md`. Con *Sobrescribir* activado se reemplaza el archivo existente; por defecto no se sustituye nada.
 - **Sobrescribir con confirmación:** si un trabajo reemplazaría archivos existentes, antes de empezar la app los lista y pide confirmación.
@@ -116,6 +122,8 @@ crates/ac-convert/       convertidor sin red a Markdown: lectores por formato, m
 apps/desktop/src-tauri/  app de bandeja (Tauri 2)  — paquete `agentcompanion`
 apps/desktop/ui/         frontend TypeScript + Vite + Svelte 5
 apps/worker/             ac-worker.exe: roles `ocr` y `mt`, CLI `selftest` y `convert`
+crates/ac-markitdown/     cliente HTTP del servicio MarkItDown (conversión principal cuando hay conexión)
+tools/markitdown-service/ servicio Python propio que envuelve MarkItDown (opcional)
 xtask/                   cargo xtask fetch | build-worker | selftest | notices
 docs/                    arquitectura, decisiones (ADR), pruebas, licencias, bugs heredados
 licenses/                avisos estáticos que se instalan con el MSI

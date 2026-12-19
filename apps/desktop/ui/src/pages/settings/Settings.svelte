@@ -8,6 +8,8 @@
     api,
     converter,
     isTranslateFailure,
+    markitdown,
+    type MarkItDownError,
     onSettingsChanged,
     onWorkerStatus,
     translator,
@@ -21,6 +23,7 @@
     type SaveError,
     type SaveWarning,
     type Settings,
+    type ToolId,
   } from '../../lib/api';
   import {
     hotkeyActionLabel,
@@ -31,15 +34,55 @@
     type MessageKey,
   } from '../../lib/i18n.svelte';
 
-  type Tab = 'general' | 'hotkeys' | 'clipnotes' | 'translator' | 'converter' | 'about';
-  const tabs: Tab[] = ['general', 'hotkeys', 'clipnotes', 'translator', 'converter', 'about'];
-  const actions: HotkeyAction[] = ['clipnotes', 'translateSelection', 'translator', 'screenOcr', 'converter'];
+  type Tab =
+    | 'general'
+    | 'tools'
+    | 'hotkeys'
+    | 'clipnotes'
+    | 'translator'
+    | 'converter'
+    | 'screenOcr'
+    | 'heel'
+    | 'etc'
+    | 'about';
+  const tabs: Tab[] = ['general', 'tools', 'hotkeys', 'clipnotes', 'translator', 'converter', 'screenOcr', 'heel', 'etc', 'about'];
+  /** Pestañas propias de una herramienta: se atenúan en la barra lateral si está desactivada. */
+  const TOOL_OF_TAB: Partial<Record<Tab, ToolId>> = {
+    clipnotes: 'clipnotes',
+    translator: 'translator',
+    converter: 'converter',
+    screenOcr: 'screenOcr',
+    heel: 'heel',
+    etc: 'etc',
+  };
+  const TOOLS: ToolId[] = ['clipnotes', 'translator', 'converter', 'screenOcr', 'heel', 'etc'];
+  /** Herramienta de cada atajo (traducir la selección es parte del traductor). */
+  const TOOL_OF_ACTION: Record<HotkeyAction, ToolId> = {
+    clipnotes: 'clipnotes',
+    translateSelection: 'translator',
+    translator: 'translator',
+    screenOcr: 'screenOcr',
+    converter: 'converter',
+    heel: 'heel',
+    etc: 'etc',
+  };
+  /** Constantes originales de la calculadora ETC (restaurar). */
+  const ETC_ORIGINAL = {
+    stepMinutes: 10,
+    deadTimeBaseHours: 1,
+    intermediateStepDeduction: 1,
+    unberthingHours: 4,
+    underwaterInspectionHours: 6,
+  };
+  const actions: HotkeyAction[] = ['clipnotes', 'translateSelection', 'translator', 'screenOcr', 'converter', 'heel', 'etc'];
   const DEFAULT_HOTKEYS: Record<HotkeyAction, string> = {
     clipnotes: 'Ctrl+Alt+N',
     translateSelection: 'Ctrl+Alt+T',
     translator: 'Ctrl+Alt+Shift+T',
     screenOcr: 'Ctrl+Alt+O',
     converter: 'Ctrl+Alt+C',
+    heel: 'Ctrl+Alt+H',
+    etc: 'Ctrl+Alt+E',
   };
 
   const initialTab = location.hash.slice(1) as Tab;
@@ -201,6 +244,10 @@
         .state()
         .then((c) => (ocrAvailable = c.ocrAvailable))
         .catch(() => {});
+      markitdown
+        .localStatus()
+        .then((l) => (mdLocal = l))
+        .catch(() => {});
       const s = await api.getSettings();
       saved = s;
       draft = clone(s);
@@ -225,6 +272,14 @@
         const tr = draft.translator;
         if (tr.windowWidth === prev.translator.windowWidth) tr.windowWidth = s.translator.windowWidth;
         if (tr.windowHeight === prev.translator.windowHeight) tr.windowHeight = s.translator.windowHeight;
+        // Parámetros de escora y ETC guardados desde sus ventanas: mismo criterio campo a campo.
+        const etc = draft.marine.etc;
+        for (const k of Object.keys(etc) as (keyof typeof etc)[]) {
+          if (etc[k] === prev.marine.etc[k]) etc[k] = s.marine.etc[k];
+        }
+        const hd = draft.marine.heel;
+        if (hd.defaultDistanceCm === prev.marine.heel.defaultDistanceCm) hd.defaultDistanceCm = s.marine.heel.defaultDistanceCm;
+        if (hd.invertConvention === prev.marine.heel.invertConvention) hd.invertConvention = s.marine.heel.invertConvention;
       });
       // Otra ventana (p. ej. el engranaje de ClipNotes) pide una pestaña concreta.
       const u2 = await listen<string>(SETTINGS_OPEN_TAB, (e) => {
@@ -279,6 +334,46 @@
     warnings = [];
   }
 
+  /** Estado de «Probar conexión» de MarkItDown (prueba el endpoint escrito, sin guardarlo). */
+  let mdBusy = $state(false);
+  /** Servicio local del instalador (se usa con la dirección vacía). */
+  let mdLocal = $state<{ installed: boolean; version: string | null } | null>(null);
+  let mdResult = $state<string | null>(null);
+
+  function markitdownErrorText(e: MarkItDownError | null | undefined): string {
+    switch (e?.code) {
+      case 'invalidEndpoint':
+        return t('markitdown.err.invalidEndpoint');
+      case 'unreachable':
+        return t('markitdown.err.unreachable');
+      case 'rejected':
+        return t('markitdown.err.rejected', { status: e.status });
+      case 'badResponse':
+        return t('markitdown.err.badResponse');
+      default:
+        return t('markitdown.err.other');
+    }
+  }
+
+  async function testMarkItDown() {
+    if (!draft) return;
+    const endpoint = draft.converter.markitdown.endpoint.trim();
+    if (!endpoint && !mdLocal?.installed) {
+      mdResult = t('settings.converter.markitdownEmpty');
+      return;
+    }
+    mdBusy = true;
+    mdResult = null;
+    try {
+      const probe = await markitdown.probe(endpoint);
+      mdResult = probe.reachable ? t('settings.converter.markitdownOk') : markitdownErrorText(probe.error);
+    } catch (e) {
+      mdResult = markitdownErrorText(e as MarkItDownError);
+    } finally {
+      mdBusy = false;
+    }
+  }
+
   async function pickClipnotesRoot() {
     if (!draft) return;
     const p = await api.pickFolder(t('settings.clipnotes.pick'), draft.clipnotes.root);
@@ -314,7 +409,14 @@
   <nav>
     <div class="nav-title">{t('settings.title')}</div>
     {#each tabs as id (id)}
-      <button class="ghost tab" class:active={tab === id} onclick={() => (tab = id)}>
+      {@const tool = TOOL_OF_TAB[id]}
+      <button
+        class="ghost tab"
+        class:active={tab === id}
+        class:off={!!tool && !!draft && !draft.tools[tool]}
+        class:sub={!!tool}
+        onclick={() => (tab = id)}
+      >
         {t(`settings.tab.${id}` as MessageKey)}
       </button>
     {/each}
@@ -325,6 +427,21 @@
       <p class="dim">{t('common.loading')}</p>
     {:else}
       <h1>{t(`settings.tab.${tab}` as MessageKey)}</h1>
+      {#if TOOL_OF_TAB[tab]}
+        {@const tool = TOOL_OF_TAB[tab]!}
+        <div class="card">
+          <div class="row">
+            <div class="label">
+              <div>{t('settings.tools.enabled')}</div>
+              <div class="desc">{t(`settings.tools.desc.${tool}` as MessageKey)}</div>
+            </div>
+            <Toggle bind:checked={draft.tools[tool]} label={t('settings.tools.enabled')} />
+          </div>
+        </div>
+        {#if !draft.tools[tool]}
+          <div class="banner warn">{t('settings.tools.disabledHint')}</div>
+        {/if}
+      {/if}
 
       {#if tab === 'general'}
         <div class="card">
@@ -372,8 +489,11 @@
           {#each actions as a (a)}
             {@const failure = statusFor(a)}
             <div class="row">
-              <div class="label">
+              <div class="label" class:dimmed={!draft.tools[TOOL_OF_ACTION[a]]}>
                 <div>{hotkeyActionLabel(a)}</div>
+                {#if !draft.tools[TOOL_OF_ACTION[a]]}
+                  <div class="desc">{t('settings.hotkeys.toolDisabled')}</div>
+                {/if}
                 {#if failure && draft.hotkeys[a] === saved?.hotkeys[a]}
                   <div class="desc warn-text">{t('settings.hotkeys.notRegistered', { message: failure.message })}</div>
                 {/if}
@@ -388,6 +508,21 @@
             </div>
           {/each}
         </div>
+      {:else if tab === 'tools'}
+        <p class="dim">{t('settings.tools.intro')}</p>
+        <div class="card">
+          {#each TOOLS as tool (tool)}
+            <div class="row">
+              <div class="label">
+                <div>{t(`settings.tab.${tool}` as MessageKey)}</div>
+                <div class="desc">{t(`settings.tools.desc.${tool}` as MessageKey)}</div>
+              </div>
+              <button class="ghost small" onclick={() => (tab = tool)}>{t('settings.tools.configure')}</button>
+              <Toggle bind:checked={draft.tools[tool]} label={t(`settings.tab.${tool}` as MessageKey)} />
+            </div>
+          {/each}
+        </div>
+      {:else if tab === 'screenOcr'}
         <div class="card">
           <div class="row">
             <div class="label">
@@ -398,6 +533,44 @@
               <option value="fast">{t('settings.screenOcr.fast')}</option>
               <option value="accurate">{t('settings.screenOcr.accurate')}</option>
             </select>
+          </div>
+        </div>
+      {:else if tab === 'heel'}
+        <div class="card">
+          <div class="row">
+            <div class="label">
+              <div>{t('marine.heel.distance')} (cm)</div>
+              <div class="desc">{t('settings.heel.distanceDesc')}</div>
+            </div>
+            <input class="num" type="number" min="1" step="1" bind:value={draft.marine.heel.defaultDistanceCm} />
+          </div>
+          <div class="row">
+            <div class="label">
+              <div>{t('marine.heel.invert')}</div>
+              <div class="desc">{t('marine.heel.invertHint')}</div>
+            </div>
+            <Toggle bind:checked={draft.marine.heel.invertConvention} label={t('marine.heel.invert')} />
+          </div>
+        </div>
+      {:else if tab === 'etc'}
+        <p class="dim">{t('settings.etc.intro')}</p>
+        <div class="card">
+          {#each [['stepMinutes', 'marine.etc.stepMinutes', 1, 1], ['deadTimeBaseHours', 'marine.etc.deadTimeBase', 0, 0.5], ['intermediateStepDeduction', 'marine.etc.deduction', 0, 1], ['unberthingHours', 'marine.etc.unberthing', 0, 0.5], ['underwaterInspectionHours', 'marine.etc.underwater', 0, 0.5]] as const as [key, label, min, step] (key)}
+            <div class="row">
+              <div class="label">
+                <div>{t(label)}</div>
+                <div class="desc">{t('settings.etc.original', { value: ETC_ORIGINAL[key] })}</div>
+              </div>
+              <input class="num" type="number" {min} {step} bind:value={draft.marine.etc[key]} />
+            </div>
+          {/each}
+          <div class="row">
+            <div class="label"><div class="desc">{t('marine.etc.paramsHint')}</div></div>
+            <button
+              class="ghost"
+              disabled={Object.entries(ETC_ORIGINAL).every(([k, v]) => draft?.marine.etc[k as keyof typeof ETC_ORIGINAL] === v)}
+              onclick={() => draft && (draft.marine.etc = { ...ETC_ORIGINAL })}>{t('marine.etc.restoreOriginal')}</button
+            >
           </div>
         </div>
       {:else if tab === 'clipnotes'}
@@ -638,6 +811,37 @@
             <div class="label">{t('settings.converter.overwrite')}</div>
             <Toggle bind:checked={draft.converter.overwrite} label={t('settings.converter.overwrite')} />
           </div>
+          <div class="row">
+            <div class="label">
+              <div>{t('settings.converter.markitdown')}</div>
+              <div class="desc">{t('settings.converter.markitdownDesc')}</div>
+            </div>
+            <Toggle bind:checked={draft.converter.markitdown.enabled} label={t('settings.converter.markitdown')} />
+          </div>
+          <div class="row">
+            <div class="label">
+              <div>{t('settings.converter.markitdownEndpoint')}</div>
+              <div class="desc">{t('settings.converter.markitdownEndpointDesc')}</div>
+              {#if mdLocal?.installed}
+                <div class="desc ok-text">{t('settings.converter.markitdownLocal', { version: mdLocal.version ?? '?' })}</div>
+              {:else if mdLocal}
+                <div class="desc">{t('settings.converter.markitdownLocalMissing')}</div>
+              {/if}
+            </div>
+            <input
+              type="text"
+              spellcheck="false"
+              placeholder={mdLocal?.installed ? t('settings.converter.markitdownLocalPlaceholder') : 'http://127.0.0.1:8765'}
+              bind:value={draft.converter.markitdown.endpoint}
+              oninput={() => (mdResult = null)}
+            />
+            <button type="button" onclick={testMarkItDown} disabled={mdBusy}>
+              {t('settings.converter.markitdownTest')}
+            </button>
+          </div>
+          {#if mdResult}
+            <div class="row"><div class="desc">{mdResult}</div></div>
+          {/if}
         </div>
       {:else if tab === 'about'}
         <AboutPanel />
@@ -733,6 +937,14 @@
   }
   .tab.active {
     background: var(--bg-elev-2);
+  }
+  .tab.off {
+    color: var(--text-faint);
+    text-decoration: line-through;
+    text-decoration-color: var(--text-faint);
+  }
+  .dimmed {
+    opacity: 0.55;
   }
   .tab.active::before {
     content: '';

@@ -1,6 +1,6 @@
 [package]
 name = "agentcompanion"
-description = "AgentCompanion: suite de bandeja (ClipNotes, traductor, convertidor a Markdown, OCR de pantalla)"
+description = "AgentCompanion: suite de bandeja (ClipNotes, traductor, convertidor a Markdown, OCR de pantalla, escora y ETC)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -26,6 +26,8 @@ ac-convert.workspace = true
 ac-workerhost.workspace = true
 ac-selection.workspace = true
 ac-screen.workspace = true
+ac-marine.workspace = true
+ac-markitdown.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "macros", "rt"] }
 tokio-util.workspace = true
 async-trait.workspace = true

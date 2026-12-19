@@ -242,6 +242,16 @@ pub const ARTIFACTS: &[Artifact] = &[
         "licenses/ctranslate2/LICENSE",
         "54aa79d9fe3c09e67a16dcd95b9e88676405a6ec174efda31036983cf7672ecb"
     ),
+    // uv (Astral) para la característica opcional «Servicio MarkItDown» del MSI: crea con Python 3.12 el
+    // entorno del servicio durante la instalación. Hash: el `digest` que publica GitHub para el asset.
+    Artifact {
+        name: "uv 0.14.0",
+        url: "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip",
+        sha256: "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f",
+        cache_name: "uv-0.14.0-x86_64-pc-windows-msvc.zip",
+        kind: Kind::Zip,
+        outputs: &[("uv.exe", "bin/uv.exe")],
+    },
 ];
 
 /// Avisos generados (no descargados).
@@ -262,6 +272,11 @@ pub const NOTICES: &[(&str, &str)] = &[
          \n\
          Citation: Tiedemann, J. & Thottingal, S. (2020). OPUS-MT - Building open translation\n\
          services for the World. EAMT 2020.\n",
+    ),
+    (
+        "uv/NOTICE.txt",
+        "uv (Astral Software Inc.), used by the installer to set up the optional MarkItDown service.\n\
+         License: MIT OR Apache-2.0. Source: https://github.com/astral-sh/uv (release 0.14.0).\n",
     ),
     (
         "paddleocr/NOTICE.txt",

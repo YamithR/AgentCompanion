@@ -37,6 +37,10 @@ pub struct Hotkeys {
     pub screen_ocr: String,
     /// Abre el convertidor a Markdown. Ausente en archivos anteriores → `Ctrl+Alt+C` (por `serde(default)`).
     pub converter: String,
+    /// Abre la escora por manómetro. Ausente en archivos anteriores → `Ctrl+Alt+H`.
+    pub heel: String,
+    /// Abre la calculadora ETC. Ausente en archivos anteriores → `Ctrl+Alt+E`.
+    pub etc: String,
 }
 
 impl Default for Hotkeys {
@@ -47,6 +51,8 @@ impl Default for Hotkeys {
             translator: "Ctrl+Alt+Shift+T".into(),
             screen_ocr: "Ctrl+Alt+O".into(),
             converter: "Ctrl+Alt+C".into(),
+            heel: "Ctrl+Alt+H".into(),
+            etc: "Ctrl+Alt+E".into(),
         }
     }
 }
@@ -172,6 +178,25 @@ pub enum OutputNaming {
     FullName,
 }
 
+/// Servicio MarkItDown del convertidor: motor principal cuando responde; si no, el convertidor offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MarkItDownSettings {
+    /// Interruptor manual. `false` usa siempre el convertidor offline, aunque haya endpoint.
+    pub enabled: bool,
+    /// Dirección del servicio propio (p. ej. `http://127.0.0.1:8765`). Vacía = no configurado.
+    pub endpoint: String,
+}
+
+impl Default for MarkItDownSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            endpoint: String::new(),
+        }
+    }
+}
+
 /// Opciones del convertidor a Markdown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -182,6 +207,7 @@ pub struct ConverterSettings {
     pub recursive: bool,
     pub overwrite: bool,
     pub naming: OutputNaming,
+    pub markitdown: MarkItDownSettings,
 }
 
 impl Default for ConverterSettings {
@@ -194,6 +220,7 @@ impl Default for ConverterSettings {
             recursive: false,
             overwrite: false,
             naming: OutputNaming::StemThenFullName,
+            markitdown: MarkItDownSettings::default(),
         }
     }
 }
@@ -209,10 +236,102 @@ pub enum ScreenOcrMode {
     Accurate,
 }
 
+/// Herramientas habilitadas. Una herramienta desactivada no aparece en la bandeja, no registra su atajo y
+/// su ventana no se abre. Todas activas por defecto (archivos anteriores incluidos).
+///
+/// El instalador (MSI) deja la selección de herramientas en el registro; `installerSnapshot` guarda la última
+/// selección aplicada, para adoptar solo los cambios del instalador y respetar lo que el usuario cambie aquí.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolsSettings {
+    pub clipnotes: bool,
+    pub translator: bool,
+    pub converter: bool,
+    pub screen_ocr: bool,
+    pub heel: bool,
+    pub etc: bool,
+    /// Selección del instalador ya aplicada (`clipnotes=1;translator=0;…`). La UI no la edita.
+    pub installer_snapshot: Option<String>,
+}
+
+impl Default for ToolsSettings {
+    fn default() -> Self {
+        Self {
+            clipnotes: true,
+            translator: true,
+            converter: true,
+            screen_ocr: true,
+            heel: true,
+            etc: true,
+            installer_snapshot: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScreenOcrSettings {
     pub mode: ScreenOcrMode,
+}
+
+/// Parámetros de la calculadora ETC (tiempo estimado de finalización de carga). Cada constante del cálculo
+/// es configurable; los valores por defecto reproducen la fórmula original de la calculadora.
+///
+/// - Tiempo muerto = `pasos × duración del paso / 60 + tiempo muerto base`.
+/// - Espera hasta el intermedio = `(pasos − descuento) × duración del paso / 60` (sin valores negativos).
+/// - Desatraque = intermedio + `unberthingHours`; inspección subacuática = intermedio + `underwaterInspectionHours`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EtcSettings {
+    /// Duración de un paso de remesa, en minutos.
+    pub step_minutes: f64,
+    /// Tiempo muerto fijo que se suma al tiempo de pasos, en horas.
+    pub dead_time_base_hours: f64,
+    /// Pasos que se descuentan de los pasos restantes para la espera hasta el intermedio.
+    pub intermediate_step_deduction: u32,
+    /// Horas desde el intermedio hasta el desatraque.
+    pub unberthing_hours: f64,
+    /// Horas desde el intermedio hasta la inspección subacuática.
+    pub underwater_inspection_hours: f64,
+}
+
+impl Default for EtcSettings {
+    fn default() -> Self {
+        Self {
+            step_minutes: 10.0,
+            dead_time_base_hours: 1.0,
+            intermediate_step_deduction: 1,
+            unberthing_hours: 4.0,
+            underwater_inspection_hours: 6.0,
+        }
+    }
+}
+
+/// Parámetros de la escora por manómetro.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HeelSettings {
+    /// Distancia horizontal por defecto entre los dos tubos del manómetro, en centímetros.
+    pub default_distance_cm: f64,
+    /// Convención invertida por defecto (la lectura mayor no está en el lado que se hunde).
+    pub invert_convention: bool,
+}
+
+impl Default for HeelSettings {
+    fn default() -> Self {
+        Self {
+            default_distance_cm: 100.0,
+            invert_convention: false,
+        }
+    }
+}
+
+/// Configuración de las herramientas marinas (escora por manómetro y ETC).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MarineSettings {
+    pub etc: EtcSettings,
+    pub heel: HeelSettings,
 }
 
 /// Configuración completa.
@@ -226,6 +345,9 @@ pub struct Settings {
     pub translator: TranslatorSettings,
     pub converter: ConverterSettings,
     pub screen_ocr: ScreenOcrSettings,
+    pub marine: MarineSettings,
+    /// Herramientas habilitadas (selección del instalador y de Configuración).
+    pub tools: ToolsSettings,
     /// Indica si ya se intentó importar la configuración de ClipNotes (Electron).
     pub legacy_imported: bool,
     /// Claves desconocidas (versiones futuras), conservadas al guardar.
@@ -243,6 +365,8 @@ impl Default for Settings {
             translator: Default::default(),
             converter: Default::default(),
             screen_ocr: Default::default(),
+            marine: Default::default(),
+            tools: Default::default(),
             legacy_imported: false,
             extra: BTreeMap::new(),
         }
@@ -513,6 +637,87 @@ mod tests {
         assert_eq!(back["converter"]["naming"], "fullName");
         assert_eq!(back["converter"]["ocrEmbeddedImages"], true);
         assert_eq!(back["converter"]["outputDir"], serde_json::Value::Null);
+    }
+
+    /// MarkItDown: sin sección se usa el interruptor encendido y ningún endpoint (convertidor offline).
+    /// Con un endpoint guardado, la sección completa se lee tal cual.
+    #[test]
+    fn markitdown_settings_default_and_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"schemaVersion":3,"converter":{"recursive":true}}"#).unwrap();
+        let s = load(&p).unwrap().settings;
+        assert_eq!(s.converter.markitdown, MarkItDownSettings::default());
+        assert!(s.converter.markitdown.enabled);
+        assert!(s.converter.markitdown.endpoint.is_empty());
+
+        std::fs::write(
+            &p,
+            r#"{"schemaVersion":3,"converter":{"markitdown":{"enabled":false,"endpoint":"http://127.0.0.1:8765"}}}"#,
+        )
+        .unwrap();
+        let s = load(&p).unwrap().settings;
+        assert!(!s.converter.markitdown.enabled);
+        assert_eq!(s.converter.markitdown.endpoint, "http://127.0.0.1:8765");
+        assert!(s.converter.recursive == ConverterSettings::default().recursive);
+    }
+
+    #[test]
+    fn tools_default_enabled_and_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"schemaVersion":3}"#).unwrap();
+        let s = load(&p).unwrap().settings;
+        assert_eq!(s.tools, ToolsSettings::default());
+        assert!(s.tools.heel && s.tools.etc && s.tools.clipnotes);
+
+        std::fs::write(
+            &p,
+            r#"{"schemaVersion":3,"tools":{"heel":false,"installerSnapshot":"heel=0"}}"#,
+        )
+        .unwrap();
+        let s = load(&p).unwrap().settings;
+        assert!(!s.tools.heel);
+        assert!(s.tools.etc, "las ausentes siguen activas");
+        assert_eq!(s.tools.installer_snapshot.as_deref(), Some("heel=0"));
+    }
+
+    /// Archivos anteriores a las herramientas marinas: sin `marine` ni `heel`/`etc` en atajos, se usan los valores
+    /// por defecto de la calculadora original (10 min por paso, 1 h base, 4 h y 6 h de desatraque e inspección).
+    #[test]
+    fn marine_settings_default_when_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"schemaVersion":3,"hotkeys":{"clipnotes":"Ctrl+Alt+N"}}"#).unwrap();
+        let s = load(&p).unwrap().settings;
+        assert_eq!(s.marine, MarineSettings::default());
+        assert_eq!(s.marine.etc.step_minutes, 10.0);
+        assert_eq!(s.marine.etc.dead_time_base_hours, 1.0);
+        assert_eq!(s.marine.etc.intermediate_step_deduction, 1);
+        assert_eq!(s.marine.etc.unberthing_hours, 4.0);
+        assert_eq!(s.marine.etc.underwater_inspection_hours, 6.0);
+        assert_eq!(s.marine.heel.default_distance_cm, 100.0);
+        assert!(!s.marine.heel.invert_convention);
+        assert_eq!(s.hotkeys.heel, "Ctrl+Alt+H");
+        assert_eq!(s.hotkeys.etc, "Ctrl+Alt+E");
+        assert_eq!(s.hotkeys.clipnotes, "Ctrl+Alt+N", "el atajo existente se respeta");
+    }
+
+    /// Un bloque `marine` parcial completa lo que falta y la ida y vuelta conserva los valores.
+    #[test]
+    fn marine_settings_partial_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, r#"{"schemaVersion":3,"marine":{"etc":{"stepMinutes":15}}}"#).unwrap();
+        let (store, _) = SettingsStore::open(p.clone()).unwrap();
+        let s = store.get();
+        assert_eq!(s.marine.etc.step_minutes, 15.0);
+        assert_eq!(s.marine.etc.unberthing_hours, 4.0);
+        store.save().unwrap();
+        let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(back["marine"]["etc"]["stepMinutes"], 15.0);
+        assert_eq!(back["marine"]["heel"]["defaultDistanceCm"], 100.0);
+        assert_eq!(back["hotkeys"]["etc"], "Ctrl+Alt+E");
     }
 
     /// Migración 2 → 3: el OCR pasa a activado (imágenes sueltas y embebidas), una sola vez, con copia

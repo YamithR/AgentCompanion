@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Textos del instalador en español. Tauri añade los que falten (TauriLanguage, TauriCodepage…). -->
+<WixLocalization Culture="es-ES" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="LaunchApp">Iniciar AgentCompanion</String>
+  <String Id="DowngradeErrorMessage">Ya hay instalada una versión más reciente de AgentCompanion.</String>
+  <String Id="InstallAppFeature">Instala AgentCompanion (bandeja, configuración y archivos comunes).</String>
+  <String Id="PathEnvVarFeature">Añade la carpeta de instalación a la variable PATH del sistema.</String>
+  <String Id="ToolsFeature">Herramientas</String>
+  <String Id="ToolsFeatureDesc">Elige las herramientas que quieres usar. Se pueden activar o desactivar después en Configuración › Herramientas.</String>
+  <String Id="ToolClipNotesDesc">Notas rápidas en una carpeta de archivos de texto.</String>
+  <String Id="ToolTranslator">Traductor</String>
+  <String Id="ToolTranslatorDesc">Traductor con motor sin conexión y traducción de la selección.</String>
+  <String Id="ToolConverter">Convertidor a Markdown</String>
+  <String Id="ToolConverterDesc">Convierte documentos a Markdown con OCR local.</String>
+  <String Id="MarkItDownService">Servicio MarkItDown (descarga ~150 MB)</String>
+  <String Id="MarkItDownServiceDesc">Instala Python 3.12 y Microsoft MarkItDown para mejores conversiones. Necesita Internet durante la instalación; si falla, el convertidor usa el motor sin conexión.</String>
+  <String Id="MarkItDownProgress">Preparando el servicio MarkItDown (descargando Python y dependencias)…</String>
+  <String Id="ToolScreenOcr">OCR de pantalla</String>
+  <String Id="ToolScreenOcrDesc">Copia el texto de una zona de la pantalla.</String>
+  <String Id="ToolHeel">Escora por manómetro</String>
+  <String Id="ToolHeelDesc">Escora del buque a partir de las lecturas del manómetro de tubo en U.</String>
+  <String Id="ToolEtc">Calculadora ETC</String>
+  <String Id="ToolEtcDesc">Hora estimada de fin de carga, intermedio, desatraque e inspección subacuática.</String>
+</WixLocalization>

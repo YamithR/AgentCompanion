@@ -6,7 +6,19 @@ export type UiLanguage = 'es' | 'en';
 export type OnlineEngine = 'none' | 'gtx';
 export type OutputNaming = 'stemThenFullName' | 'fullName';
 export type ScreenOcrMode = 'fast' | 'accurate';
-export type HotkeyAction = 'clipnotes' | 'translateSelection' | 'translator' | 'screenOcr' | 'converter';
+export type HotkeyAction = 'clipnotes' | 'translateSelection' | 'translator' | 'screenOcr' | 'converter' | 'heel' | 'etc';
+
+/** Herramientas habilitadas (instalador y Configuración). `installerSnapshot` lo gestiona la app. */
+export interface ToolsSettings {
+  clipnotes: boolean;
+  translator: boolean;
+  converter: boolean;
+  screenOcr: boolean;
+  heel: boolean;
+  etc: boolean;
+  installerSnapshot: string | null;
+}
+export type ToolId = Exclude<keyof ToolsSettings, 'installerSnapshot'>;
 
 export interface Settings {
   schemaVersion: number;
@@ -37,11 +49,14 @@ export interface Settings {
     outputDir: string | null;
     ocrEnabled: boolean;
     ocrEmbeddedImages: boolean;
+    markitdown: MarkItDownSettings;
     recursive: boolean;
     overwrite: boolean;
     naming: OutputNaming;
   };
   screenOcr: { mode: ScreenOcrMode };
+  marine: { etc: EtcParams; heel: HeelParams };
+  tools: ToolsSettings;
   legacyImported: boolean;
   // Claves desconocidas (versiones futuras) se conservan tal cual.
   [extra: string]: unknown;
@@ -238,6 +253,121 @@ export const clipnotes = {
   openSettings: () => invoke<void>('clipnotes_open_settings'),
 };
 
+// --- Herramientas marinas (espejo de ac_core::settings::{EtcSettings, HeelSettings} y ac_marine) ---
+
+/** Constantes configurables de la calculadora ETC (valores por defecto = calculadora original). */
+export interface EtcParams {
+  /** Duración de un paso de remesa, en minutos. */
+  stepMinutes: number;
+  /** Tiempo muerto fijo que se suma, en horas. */
+  deadTimeBaseHours: number;
+  /** Pasos que se descuentan de los restantes para la espera hasta el intermedio. */
+  intermediateStepDeduction: number;
+  /** Horas desde el intermedio hasta el desatraque. */
+  unberthingHours: number;
+  /** Horas desde el intermedio hasta la inspección subacuática. */
+  underwaterInspectionHours: number;
+}
+
+export interface HeelParams {
+  defaultDistanceCm: number;
+  invertConvention: boolean;
+}
+
+export interface MarineSettings {
+  etc: EtcParams;
+  heel: HeelParams;
+}
+
+export interface HeelInput {
+  port: string;
+  starboard: string;
+  distance: string;
+  invert: boolean;
+}
+
+export type HeelSide = 'upright' | 'starboard' | 'port';
+
+export interface HeelResult {
+  side: HeelSide;
+  angleDeg: number;
+  absDeg: number;
+  dmsDeg: number;
+  dmsMinutes: number;
+  tan: number;
+  radians: number;
+  levelDifferenceCm: number;
+  slopeCmPerM: number;
+  drawAngleDeg: number;
+  clipped: boolean;
+  portCm: number;
+  starboardCm: number;
+  distanceCm: number;
+  minuendCm: number;
+  subtrahendCm: number;
+}
+
+export interface EtcInput {
+  totalCargo: string;
+  loadedCargo: string;
+  trimmingCargo: string;
+  loadingRate: string;
+  stepsRemaining: string;
+}
+
+export interface EtcResult {
+  totalCargo: number;
+  loadedCargo: number;
+  trimmingCargo: number;
+  cargoBeforeIntermediate: number;
+  loadingRate: number;
+  stepsRemaining: number;
+  loadingTimeH: number;
+  deadTimeH: number;
+  totalCompletionTimeH: number;
+  loadingTimeBeforeIntermediateH: number;
+  intermediateWaitingTimeH: number;
+  timeToIntermediateH: number;
+  nowEpoch: number;
+  intermediateEpoch: number;
+  unberthingEpoch: number;
+  underwaterInspectionEpoch: number;
+  etcEpoch: number;
+}
+
+/** Error de cálculo de `ac_marine::MarineError` (código para traducir en la UI). */
+export type MarineError =
+  | { code: 'invalidNumber'; field: MarineField }
+  | { code: 'negative'; field: MarineField }
+  | { code: 'distanceNotPositive' }
+  | { code: 'loadingRateNotPositive' }
+  | { code: 'loadedExceedsTotal' }
+  | { code: 'trimmingNegative' }
+  | { code: 'trimmingExceedsTotal' }
+  | { code: 'stepsInvalid' }
+  | { code: 'intermediatePassed'; cargoBeforeIntermediate: number; loadedCargo: number }
+  | { code: 'invalidParam'; name: string };
+
+export type MarineField =
+  | 'port'
+  | 'starboard'
+  | 'distance'
+  | 'totalCargo'
+  | 'loadedCargo'
+  | 'trimmingCargo'
+  | 'loadingRate'
+  | 'stepsRemaining';
+
+export type MarineSaveError = { kind: 'invalid'; error: MarineError } | { kind: 'io'; message: string };
+
+export const marine = {
+  settings: () => invoke<MarineSettings>('marine_settings'),
+  heel: (input: HeelInput) => invoke<HeelResult>('marine_heel', { input }),
+  etc: (input: EtcInput, params: EtcParams) => invoke<EtcResult>('marine_etc', { input, params }),
+  saveEtc: (params: EtcParams) => invoke<MarineSettings>('marine_save_etc', { params }),
+  saveHeel: (params: HeelParams) => invoke<MarineSettings>('marine_save_heel', { params }),
+};
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   saveSettings: (settings: Settings) => invoke<SaveOutcome>('save_settings', { settings }),
@@ -250,7 +380,7 @@ export const api = {
   openLicensesFolder: () => invoke<void>('open_licenses_folder'),
   pickFolder: (title?: string, defaultPath?: string | null) =>
     invoke<string | null>('pick_folder', { title, defaultPath: defaultPath ?? undefined }),
-  showWindow: (label: 'clipnotes' | 'translator' | 'converter' | 'settings' | 'about', tab?: string) =>
+  showWindow: (label: 'clipnotes' | 'translator' | 'converter' | 'heel' | 'etc' | 'settings' | 'about', tab?: string) =>
     invoke<void>('show_window', { label, tab }),
   closeCurrentWindow: () => invoke<void>('close_current_window'),
 };
@@ -425,6 +555,41 @@ export interface ConvertProgress {
   report: ConvertReport | null;
   error: ConvertError | null;
   reason: string | null;
+  /** Motor que produjo la salida cuando `state === 'done'`. */
+  engine: ConvertEngine | null;
+}
+
+/** Motor de conversión de un archivo: MarkItDown (servicio propio) u offline (convertidor de siempre). */
+export type ConvertEngine = 'markitdown' | 'offline';
+
+/** Configuración del servicio MarkItDown (`converter.markitdown` en los ajustes). */
+export interface MarkItDownSettings {
+  enabled: boolean;
+  endpoint: string;
+}
+
+/** Errores del servicio MarkItDown (como los serializa el backend). */
+export type MarkItDownError =
+  | { code: 'invalidEndpoint' }
+  | { code: 'unreachable' }
+  | { code: 'rejected'; status: number }
+  | { code: 'badResponse' }
+  | { code: 'tooLarge' }
+  | { code: 'uploadTooLarge' }
+  | { code: 'readFile' }
+  | { code: 'clientSetup' };
+
+/** Resultado de «Probar conexión». */
+export interface MarkItDownProbe {
+  reachable: boolean;
+  error: MarkItDownError | null;
+}
+
+/** Servicio MarkItDown local instalado por el MSI. */
+export interface MarkItDownLocalStatus {
+  installed: boolean;
+  running: boolean;
+  version: string | null;
 }
 
 export interface ConverterInfo {
@@ -444,6 +609,8 @@ export interface ConvertStartOptions {
   ocrEnabled: boolean;
   /** OCR de imágenes embebidas (DOCX, PPTX, XLSX, ODS). Solo aplica si `ocrEnabled`. */
   ocrEmbeddedImages: boolean;
+  /** MarkItDown activo para este trabajo (ajuste de la ventana). Sin endpoint o sin conexión, va offline. */
+  markitdown: boolean;
 }
 
 export interface ConvertPreview {
@@ -501,6 +668,18 @@ export const converter = {
     invoke<string[] | null>('converter_pick_files', { title, filterLabel }),
   readOutput: (path: string) => invoke<ConvertPreview>('converter_read_output', { path }),
   openOutputDir: (path: string) => invoke<void>('converter_open_output_dir', { path }),
+};
+
+/** Pop-ups flotantes (Escora, ETC): chincheta para que no se oculten al perder el foco. */
+export const popup = {
+  setPinned: (pinned: boolean) => invoke<void>('popup_set_pinned', { pinned }),
+  pinned: () => invoke<boolean>('popup_pinned'),
+};
+
+/** Servicio MarkItDown: comprobación de conexión (no guarda nada). */
+export const markitdown = {
+  probe: (endpoint: string) => invoke<MarkItDownProbe>('markitdown_probe', { endpoint }),
+  localStatus: () => invoke<MarkItDownLocalStatus>('markitdown_local_status'),
 };
 
 export function onConvertProgress(cb: (p: ConvertProgress) => void): Promise<UnlistenFn> {

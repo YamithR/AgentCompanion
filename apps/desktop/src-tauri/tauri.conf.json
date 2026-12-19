@@ -54,7 +54,12 @@
       },
       "wix": {
         "upgradeCode": "C848BA32-68D0-43B2-9C9A-DA3B495CC77D",
-        "language": ["es-ES", "en-US"]
+        "language": {
+          "es-ES": { "localePath": "wix/locales/es-ES.wxl" },
+          "en-US": { "localePath": "wix/locales/en-US.wxl" }
+        },
+        "template": "wix/main.wxs",
+        "fragmentPaths": ["wix/tools.wxs"]
       }
     }
   }

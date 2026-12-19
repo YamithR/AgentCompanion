@@ -27,15 +27,21 @@ pub enum HotkeyAction {
     ScreenOcr,
     #[serde(rename = "converter")]
     Converter,
+    #[serde(rename = "heel")]
+    Heel,
+    #[serde(rename = "etc")]
+    Etc,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 5] = [
+    pub const ALL: [HotkeyAction; 7] = [
         HotkeyAction::ClipNotes,
         HotkeyAction::TranslateSelection,
         HotkeyAction::Translator,
         HotkeyAction::ScreenOcr,
         HotkeyAction::Converter,
+        HotkeyAction::Heel,
+        HotkeyAction::Etc,
     ];
 
     pub fn get(self, h: &Hotkeys) -> &str {
@@ -45,6 +51,8 @@ impl HotkeyAction {
             HotkeyAction::Translator => &h.translator,
             HotkeyAction::ScreenOcr => &h.screen_ocr,
             HotkeyAction::Converter => &h.converter,
+            HotkeyAction::Heel => &h.heel,
+            HotkeyAction::Etc => &h.etc,
         }
     }
 
@@ -55,6 +63,8 @@ impl HotkeyAction {
             HotkeyAction::Translator => "translator",
             HotkeyAction::ScreenOcr => "screenOcr",
             HotkeyAction::Converter => "converter",
+            HotkeyAction::Heel => "heel",
+            HotkeyAction::Etc => "etc",
         }
     }
 }
@@ -696,6 +706,8 @@ mod tests {
             translator: t.into(),
             screen_ocr: o.into(),
             converter: Hotkeys::default().converter,
+            heel: Hotkeys::default().heel,
+            etc: Hotkeys::default().etc,
         }
     }
 
@@ -710,7 +722,11 @@ mod tests {
             m.action_for(&parse("ctrl+alt+c").unwrap().unwrap().1),
             Some(HotkeyAction::Converter)
         );
-        assert_eq!(reg.active.len(), 5);
+        assert_eq!(
+            reg.active.len(),
+            7,
+            "cinco de siempre más escora (Ctrl+Alt+H) y ETC (Ctrl+Alt+E)"
+        );
     }
 
     #[test]
@@ -911,6 +927,6 @@ mod tests {
         assert!(reg.active.is_empty());
         assert!(m.resume(&mut reg).is_empty());
         assert!(reg.has("Ctrl+Alt+M") && !reg.has("Ctrl+Alt+N"));
-        assert_eq!(reg.active.len(), 5);
+        assert_eq!(reg.active.len(), 7);
     }
 }

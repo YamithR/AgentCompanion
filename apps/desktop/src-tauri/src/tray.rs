@@ -50,6 +50,8 @@ mod ids {
     pub const TRANSLATOR: &str = "translator";
     pub const CONVERTER: &str = "converter";
     pub const SCREEN_OCR: &str = "screen_ocr";
+    pub const HEEL: &str = "heel";
+    pub const ETC: &str = "etc";
     pub const SETTINGS: &str = "settings";
     pub const ABOUT: &str = "about";
     pub const QUIT: &str = "quit";
@@ -57,30 +59,37 @@ mod ids {
 
 fn build_menu(app: &AppHandle, lang: UiLanguage) -> tauri::Result<Menu<Wry>> {
     // Atajos activos (los ajustes ya están guardados cuando se reconstruye el menú).
-    let hk = app.state::<AppState>().store.get().hotkeys;
-    let item = |id: &str, key: Key, enabled: bool, action: Option<HotkeyAction>| {
+    let settings = app.state::<AppState>().store.get();
+    let hk = crate::tools::effective_hotkeys(&settings);
+    let item = |id: &str, key: Key, action: Option<HotkeyAction>| {
         let accelerator = action.and_then(|a| menu_accelerator(a.get(&hk)));
-        MenuItem::with_id(app, id, t(lang, key), enabled, accelerator.as_deref())
+        MenuItem::with_id(app, id, t(lang, key), true, accelerator.as_deref())
     };
-    Menu::with_items(
-        app,
-        &[
-            &item(ids::CLIPNOTES, Key::TrayClipNotes, true, Some(HotkeyAction::ClipNotes))?,
-            &item(
-                ids::TRANSLATOR,
-                Key::TrayTranslator,
-                true,
-                Some(HotkeyAction::Translator),
-            )?,
-            &item(ids::CONVERTER, Key::TrayConverter, true, Some(HotkeyAction::Converter))?,
-            &item(ids::SCREEN_OCR, Key::TrayScreenOcr, true, Some(HotkeyAction::ScreenOcr))?,
-            &PredefinedMenuItem::separator(app)?,
-            &item(ids::SETTINGS, Key::TraySettings, true, None)?,
-            &item(ids::ABOUT, Key::TrayAbout, true, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &item(ids::QUIT, Key::TrayQuit, true, None)?,
-        ],
-    )
+    let menu = Menu::new(app)?;
+    // Solo las herramientas habilitadas (selección del instalador o de Configuración).
+    let tools = [
+        (ids::CLIPNOTES, Key::TrayClipNotes, HotkeyAction::ClipNotes),
+        (ids::TRANSLATOR, Key::TrayTranslator, HotkeyAction::Translator),
+        (ids::CONVERTER, Key::TrayConverter, HotkeyAction::Converter),
+        (ids::SCREEN_OCR, Key::TrayScreenOcr, HotkeyAction::ScreenOcr),
+        (ids::HEEL, Key::TrayHeel, HotkeyAction::Heel),
+        (ids::ETC, Key::TrayEtc, HotkeyAction::Etc),
+    ];
+    let mut any = false;
+    for (id, key, action) in tools {
+        if crate::tools::Tool::for_action(action).enabled(&settings.tools) {
+            menu.append(&item(id, key, Some(action))?)?;
+            any = true;
+        }
+    }
+    if any {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    menu.append(&item(ids::SETTINGS, Key::TraySettings, None)?)?;
+    menu.append(&item(ids::ABOUT, Key::TrayAbout, None)?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&item(ids::QUIT, Key::TrayQuit, None)?)?;
+    Ok(menu)
 }
 
 fn on_menu_event(app: &AppHandle, event: MenuEvent) {
@@ -89,6 +98,8 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         ids::TRANSLATOR => windows::show(app, WindowKind::Translator),
         ids::CONVERTER => windows::show(app, WindowKind::Converter),
         ids::SCREEN_OCR => crate::screen_ocr::start(app),
+        ids::HEEL => windows::show(app, WindowKind::Heel),
+        ids::ETC => windows::show(app, WindowKind::Etc),
         ids::SETTINGS => windows::show(app, WindowKind::Settings),
         ids::ABOUT => windows::show(app, WindowKind::About),
         ids::QUIT => {
@@ -108,7 +119,13 @@ fn on_tray_event(tray: &TrayIcon, event: TrayIconEvent) {
         ..
     } = event
     {
-        windows::toggle_clipnotes(tray.app_handle());
+        let app = tray.app_handle();
+        // Sin ClipNotes, el clic izquierdo abre Configuración.
+        if app.state::<AppState>().store.get().tools.clipnotes {
+            windows::toggle_clipnotes(app);
+        } else {
+            windows::show(app, WindowKind::Settings);
+        }
     }
 }
 

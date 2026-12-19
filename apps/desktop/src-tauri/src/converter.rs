@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ac_convert::{
-    ConvertError, ConvertOptions, FileReport, Limits, OcrSource, PageGeometry, PdfTextSource, convert_file, output_name,
+    ConvertError, ConvertOptions, ConvertedFile, FileReport, Limits, OcrSource, PageGeometry, PdfTextSource,
+    convert_file, output_name,
 };
 use ac_core::fsx::{write_atomic, write_new};
 use ac_core::settings::{ConverterSettings, OutputNaming};
@@ -99,6 +100,8 @@ pub struct StartOptions {
     pub ocr_enabled: Option<bool>,
     /// OCR de imágenes embebidas de este trabajo. `None` usa `converter.ocrEmbeddedImages`.
     pub ocr_embedded_images: Option<bool>,
+    /// MarkItDown de este trabajo (interruptor de la ventana). `None` usa `converter.markitdown.enabled`.
+    pub markitdown: Option<bool>,
 }
 
 /// Opciones ya resueltas contra la configuración guardada.
@@ -112,6 +115,11 @@ pub struct Plan {
     pub ocr: bool,
     /// Imágenes embebidas con OCR para el trabajo.
     pub ocr_embedded: bool,
+    /// MarkItDown activo para el trabajo: interruptor encendido y endpoint configurado. La disponibilidad
+    /// (conexión) se comprueba al arrancar la cola.
+    pub markitdown: bool,
+    /// Endpoint del servicio MarkItDown (vacío = no configurado).
+    pub markitdown_endpoint: String,
 }
 
 /// Inicio pendiente de confirmación: la expansión ya hecha y el token que exige `converter_start_confirmed`.
@@ -203,6 +211,8 @@ pub struct Progress {
     pub error: Option<ConvertError>,
     /// Motivo cuando `state == "skipped"` (`unsupportedExtension`, `link`, `cancelled`, …).
     pub reason: Option<&'static str>,
+    /// Motor que produjo la salida cuando `state == "done"`: `markitdown` u `offline`.
+    pub engine: Option<&'static str>,
 }
 
 impl Progress {
@@ -216,6 +226,7 @@ impl Progress {
             report: None,
             error: None,
             reason: None,
+            engine: None,
         }
     }
 }
@@ -248,6 +259,10 @@ pub fn resolve_plan(settings: &ConverterSettings, opts: &StartOptions) -> Result
         }
         None => None,
     };
+    // Endpoint ya validado al guardar; si llegara uno inválido, se trata como no configurado (offline).
+    let endpoint = ac_markitdown::normalize_endpoint(&settings.markitdown.endpoint).unwrap_or_default();
+    // Sin dirección propia se usa el servicio local que instala el MSI, si existe (en pruebas, nunca).
+    let local = endpoint.is_empty() && !cfg!(test) && crate::markitdown_service::local_install().is_some();
     Ok(Plan {
         out_dir,
         naming: opts.naming.unwrap_or(settings.naming),
@@ -255,6 +270,8 @@ pub fn resolve_plan(settings: &ConverterSettings, opts: &StartOptions) -> Result
         recursive: opts.recursive,
         ocr: opts.ocr_enabled.unwrap_or(settings.ocr_enabled),
         ocr_embedded: opts.ocr_embedded_images.unwrap_or(settings.ocr_embedded_images),
+        markitdown: opts.markitdown.unwrap_or(settings.markitdown.enabled) && (!endpoint.is_empty() || local),
+        markitdown_endpoint: endpoint,
     })
 }
 
@@ -930,6 +947,81 @@ struct JobCtx {
     ocr_embedded: bool,
     /// Carpeta de temporales de las imágenes que se envían al worker.
     tmp_dir: PathBuf,
+    /// Cliente MarkItDown listo (endpoint configurado y respondiendo). `None` = convertidor offline.
+    /// Se rellena al arrancar la cola, en el hilo de bloqueo, no en la UI.
+    markitdown: Option<ac_markitdown::Client>,
+    /// Aviso que acompaña a los archivos convertidos offline cuando MarkItDown estaba configurado.
+    markitdown_warning: Option<&'static str>,
+}
+
+/// Comprueba la conexión con MarkItDown al arrancar la cola. Sin conexión, el trabajo entero va offline y
+/// los informes llevan el aviso `markitdownUnavailable`.
+fn probe_markitdown(plan: &Plan) -> (Option<ac_markitdown::Client>, Option<&'static str>) {
+    if !plan.markitdown {
+        return (None, None);
+    }
+    // Endpoint vacío = servicio local del instalador: se arranca ahora si hace falta.
+    let endpoint = if plan.markitdown_endpoint.is_empty() {
+        match crate::markitdown_service::ensure_local(crate::markitdown_service::START_TIMEOUT) {
+            Some(e) => e,
+            None => return (None, Some("markitdownUnavailable")),
+        }
+    } else {
+        plan.markitdown_endpoint.clone()
+    };
+    match ac_markitdown::Client::new(&endpoint).and_then(|c| c.probe().map(|()| c)) {
+        Ok(client) => (Some(client), None),
+        Err(e) => {
+            tracing::info!(error = %e, "MarkItDown no disponible; el trabajo usa el convertidor offline");
+            (None, Some("markitdownUnavailable"))
+        }
+    }
+}
+
+/// Convierte un archivo con MarkItDown (lectura completa del archivo y envío).
+fn markitdown_file(client: &ac_markitdown::Client, path: &Path) -> Result<String, ac_markitdown::MarkItDownError> {
+    use ac_markitdown::MarkItDownError;
+    let meta = std::fs::metadata(path).map_err(|_| MarkItDownError::ReadFile)?;
+    if meta.len() > ac_markitdown::MAX_UPLOAD_BYTES {
+        return Err(MarkItDownError::UploadTooLarge);
+    }
+    let bytes = std::fs::read(path).map_err(|_| MarkItDownError::ReadFile)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    client.convert(&bytes, ext)
+}
+
+/// Motor de conversión de un archivo. Con MarkItDown disponible se usa primero; si falla, o no hay
+/// conexión, el archivo pasa al convertidor offline (que sigue siendo el de siempre, OCR incluido). El aviso
+/// queda en el informe. Devuelve también el motor que produjo el Markdown.
+fn convert_content(
+    ctx: &JobCtx,
+    path: &Path,
+    opts: &ConvertOptions<'_>,
+) -> Result<(ConvertedFile, &'static str), ConvertError> {
+    let mut warning = ctx.markitdown_warning;
+    if let Some(client) = ctx.markitdown.as_ref() {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            return Err(ConvertError::Cancelled);
+        }
+        match markitdown_file(client, path) {
+            Ok(markdown) => {
+                let report = FileReport {
+                    empty_output: markdown.trim().is_empty(),
+                    ..FileReport::default()
+                };
+                return Ok((ConvertedFile { markdown, report }, "markitdown"));
+            }
+            Err(e) => {
+                tracing::warn!(file = %path.display(), error = %e, "MarkItDown falló; se usa el convertidor offline");
+                warning = Some("markitdownFailed");
+            }
+        }
+    }
+    let mut converted = convert_file(path, opts, &ctx.cancel)?;
+    if let Some(w) = warning {
+        converted.report.warnings.push(w.to_string());
+    }
+    Ok((converted, "offline"))
 }
 
 /// Procesa la cola de un trabajo (hilo de bloqueo).
@@ -997,7 +1089,7 @@ fn convert_one(ctx: &JobCtx, index: usize, path: &Path) -> Progress {
         ocr: ocr_source.as_ref().map(|o| o as &dyn OcrSource),
         ocr_embedded: ctx.ocr_embedded,
     };
-    let converted = match convert_file(path, &opts, &ctx.cancel) {
+    let (converted, engine) = match convert_content(ctx, path, &opts) {
         Ok(c) => c,
         Err(ConvertError::Cancelled) => {
             let mut ev = Progress::new(job, index, path, "skipped");
@@ -1037,6 +1129,7 @@ fn convert_one(ctx: &JobCtx, index: usize, path: &Path) -> Progress {
     let mut ev = Progress::new(job, index, path, "done");
     ev.output = Some(target.display().to_string());
     ev.report = Some(converted.report);
+    ev.engine = Some(engine);
     ev
 }
 
@@ -1092,6 +1185,8 @@ fn spawn_job(app: &AppHandle, state: &ConverterState, expansion: Expansion, plan
         ocr,
         ocr_embedded,
         tmp_dir: settings.paths.temp_dir(),
+        markitdown: None,
+        markitdown_warning: None,
     };
     tauri::async_runtime::spawn_blocking(move || {
         if !notices.is_empty() {
@@ -1107,6 +1202,11 @@ fn spawn_job(app: &AppHandle, state: &ConverterState, expansion: Expansion, plan
                 }),
             );
         }
+        // La comprobación de conexión bloquea hasta PROBE_TIMEOUT: se hace aquí, fuera del hilo de la UI.
+        let mut ctx = ctx;
+        let (markitdown, markitdown_warning) = probe_markitdown(&ctx.plan);
+        ctx.markitdown = markitdown;
+        ctx.markitdown_warning = markitdown_warning;
         run_job(&ctx, &entries);
     });
     job
@@ -1511,6 +1611,8 @@ mod tests {
             recursive: false,
             ocr: false,
             ocr_embedded: false,
+            markitdown: false,
+            markitdown_endpoint: String::new(),
         };
         let input = dir.path().join("informe.pdf");
         let mut reserved = HashSet::new();
@@ -1532,6 +1634,8 @@ mod tests {
             recursive: false,
             ocr: false,
             ocr_embedded: false,
+            markitdown: false,
+            markitdown_endpoint: String::new(),
         };
         let out = choose_output(&plan, &dir.path().join("a.txt"), &HashSet::new()).unwrap();
         assert_eq!(out, dir.path().join("a.md"));
@@ -1858,6 +1962,8 @@ mod tests {
                 recursive: false,
                 ocr: false,
                 ocr_embedded: false,
+                markitdown: false,
+                markitdown_endpoint: String::new(),
             },
             token: token.into(),
         }
@@ -1891,6 +1997,8 @@ mod tests {
             recursive: false,
             ocr: false,
             ocr_embedded: false,
+            markitdown: false,
+            markitdown_endpoint: String::new(),
         };
         // Sin overwrite nunca hay salidas a reemplazar.
         assert!(overwrite_targets(&entries, &plan).is_empty());
@@ -1937,5 +2045,73 @@ mod tests {
         assert_eq!(v["index"], 2);
         assert_eq!(v["state"], "failed");
         assert_eq!(v["error"]["kind"], "tooLarge");
+    }
+}
+
+#[cfg(test)]
+mod markitdown_plan_tests {
+    use super::*;
+    use ac_core::settings::{ConverterSettings, MarkItDownSettings};
+
+    fn with_markitdown(enabled: bool, endpoint: &str) -> ConverterSettings {
+        ConverterSettings {
+            markitdown: MarkItDownSettings {
+                enabled,
+                endpoint: endpoint.into(),
+            },
+            ..ConverterSettings::default()
+        }
+    }
+
+    #[test]
+    fn markitdown_needs_switch_on_and_an_endpoint() {
+        let none = resolve_plan(&with_markitdown(true, ""), &StartOptions::default()).unwrap();
+        assert!(!none.markitdown, "sin endpoint no hay MarkItDown");
+
+        let on = resolve_plan(
+            &with_markitdown(true, "http://127.0.0.1:8765/"),
+            &StartOptions::default(),
+        )
+        .unwrap();
+        assert!(on.markitdown);
+        assert_eq!(on.markitdown_endpoint, "http://127.0.0.1:8765");
+
+        let off_setting = resolve_plan(
+            &with_markitdown(false, "http://127.0.0.1:8765"),
+            &StartOptions::default(),
+        )
+        .unwrap();
+        assert!(!off_setting.markitdown, "interruptor guardado apagado");
+
+        let off_job = resolve_plan(
+            &with_markitdown(true, "http://127.0.0.1:8765"),
+            &StartOptions {
+                markitdown: Some(false),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!off_job.markitdown, "interruptor de la ventana apagado");
+    }
+
+    #[test]
+    fn unreachable_service_falls_back_with_a_warning() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let plan = resolve_plan(
+            &with_markitdown(true, &format!("http://127.0.0.1:{port}")),
+            &StartOptions::default(),
+        )
+        .unwrap();
+        let (client, warning) = probe_markitdown(&plan);
+        assert!(client.is_none());
+        assert_eq!(warning, Some("markitdownUnavailable"));
+
+        let off = resolve_plan(&with_markitdown(false, ""), &StartOptions::default()).unwrap();
+        let (client, warning) = probe_markitdown(&off);
+        assert!(client.is_none() && warning.is_none());
     }
 }

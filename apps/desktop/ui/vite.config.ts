@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 
 // Una entrada HTML por ventana de Tauri (multi-page). Los nombres coinciden con las etiquetas
 // de ventana del lado Rust (`src-tauri/src/windows.rs`).
-const pages = ['clipnotes', 'translator', 'converter', 'settings', 'about', 'overlay'];
+const pages = ['clipnotes', 'translator', 'converter', 'heel', 'etc', 'settings', 'about', 'overlay'];
 
 export default defineConfig({
   plugins: [svelte()],

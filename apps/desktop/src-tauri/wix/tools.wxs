@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Herramientas de AgentCompanion como características del MSI (árbol de características de la plantilla
+  wix/main.wxs).
+
+  - Cada herramienta deja un DWORD en HKLM\SOFTWARE\AgentCompanion\Tools si se elige. La app lo lee al arrancar
+    (src/tools.rs) y adopta la selección; desmarcarla en una modificación quita el valor.
+  - «Servicio MarkItDown» (dentro del convertidor) instala uv, server.py y requirements.txt, y una acción
+    personalizada crea con Python 3.12 el entorno en %ProgramData%\AgentCompanion\markitdown. Si falla (p. ej.
+    sin red) la instalación sigue: la app usa el convertidor sin conexión.
+
+  Rutas relativas a este archivo: Tauri compila los fragmentos desde su ubicación original.
+-->
+<?if $(sys.BUILDARCH)="x86"?>
+    <?define Win64 = "no" ?>
+<?else?>
+    <?define Win64 = "yes" ?>
+<?endif?>
+<?define Repo = "$(sys.SOURCEFILEDIR)..\..\..\.." ?>
+
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+    <Fragment>
+        <DirectoryRef Id="INSTALLDIR">
+            <Component Id="ToolsKey" Guid="6B1F2C3E-1D4A-4F57-9E7B-2C8D1A0E4B11" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="Present" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="ToolReg_clipnotes" Guid="0E6C5A3B-7F21-4B8E-A1D9-5C4F3E2B1A01" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="clipnotes" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="ToolReg_translator" Guid="0E6C5A3B-7F21-4B8E-A1D9-5C4F3E2B1A02" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="translator" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="ToolReg_converter" Guid="0E6C5A3B-7F21-4B8E-A1D9-5C4F3E2B1A03" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="converter" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="ToolReg_screenOcr" Guid="0E6C5A3B-7F21-4B8E-A1D9-5C4F3E2B1A04" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="screenOcr" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="ToolReg_heel" Guid="0E6C5A3B-7F21-4B8E-A1D9-5C4F3E2B1A05" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="heel" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="ToolReg_etc" Guid="0E6C5A3B-7F21-4B8E-A1D9-5C4F3E2B1A06" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="etc" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+
+            <Directory Id="MarkItDownDir" Name="markitdown">
+                <Component Id="MarkItDownFiles" Guid="3A9D7E21-5B6C-4F80-9D2E-1F4A6B8C0D21" Win64="$(var.Win64)">
+                    <File Id="MarkItDownServer" Name="server.py" Source="$(var.Repo)\tools\markitdown-service\server.py" KeyPath="yes" />
+                    <File Id="MarkItDownRequirements" Name="requirements.txt" Source="$(var.Repo)\tools\markitdown-service\requirements.txt" />
+                    <File Id="MarkItDownSetup" Name="markitdown-setup.ps1" Source="$(sys.SOURCEFILEDIR)markitdown-setup.ps1" />
+                    <File Id="MarkItDownUv" Name="uv.exe" Source="$(var.Repo)\vendor\bin\uv.exe" />
+                    <RegistryValue Root="HKLM" Key="SOFTWARE\AgentCompanion\Tools" Name="markitdownService" Type="integer" Value="1" />
+                </Component>
+            </Directory>
+        </DirectoryRef>
+
+        <!-- Instalar/actualizar el entorno: diferida, como SYSTEM, sin bloquear la instalación si falla. -->
+        <CustomAction Id="MarkItDownSetup" Directory="MarkItDownDir" Execute="deferred" Impersonate="no" Return="ignore"
+            ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File &quot;[MarkItDownDir]markitdown-setup.ps1&quot; -Action install -Target &quot;[CommonAppDataFolder]AgentCompanion\markitdown&quot; -Uv &quot;[MarkItDownDir]uv.exe&quot; -Requirements &quot;[MarkItDownDir]requirements.txt&quot; -Server &quot;[MarkItDownDir]server.py&quot;" />
+        <!-- Quitar el entorno al desmarcar la característica o desinstalar (no en una actualización mayor). -->
+        <CustomAction Id="MarkItDownRemove" Directory="INSTALLDIR" Execute="deferred" Impersonate="no" Return="ignore"
+            ExeCommand="&quot;[System64Folder]cmd.exe&quot; /c rmdir /s /q &quot;[CommonAppDataFolder]AgentCompanion\markitdown&quot;" />
+        <InstallExecuteSequence>
+            <Custom Action="MarkItDownSetup" Before="InstallFinalize"><![CDATA[(&MarkItDownService = 3) AND NOT REMOVE~="ALL"]]></Custom>
+            <Custom Action="MarkItDownRemove" Before="InstallFinalize"><![CDATA[(&MarkItDownService = 2) AND (!MarkItDownService = 3) AND NOT UPGRADINGPRODUCTCODE]]></Custom>
+        </InstallExecuteSequence>
+        <UI>
+            <ProgressText Action="MarkItDownSetup">!(loc.MarkItDownProgress)</ProgressText>
+        </UI>
+
+        <FeatureGroup Id="AgentCompanionTools">
+            <Feature Id="ToolsRoot" Title="!(loc.ToolsFeature)" Description="!(loc.ToolsFeatureDesc)" Level="1"
+                     AllowAdvertise="no" Display="expand" Absent="disallow">
+                <ComponentRef Id="ToolsKey" />
+                <Feature Id="ToolClipNotes" Title="ClipNotes" Description="!(loc.ToolClipNotesDesc)" Level="1" AllowAdvertise="no">
+                    <ComponentRef Id="ToolReg_clipnotes" />
+                </Feature>
+                <Feature Id="ToolTranslator" Title="!(loc.ToolTranslator)" Description="!(loc.ToolTranslatorDesc)" Level="1" AllowAdvertise="no">
+                    <ComponentRef Id="ToolReg_translator" />
+                </Feature>
+                <Feature Id="ToolConverter" Title="!(loc.ToolConverter)" Description="!(loc.ToolConverterDesc)" Level="1" AllowAdvertise="no" Display="expand">
+                    <ComponentRef Id="ToolReg_converter" />
+                    <Feature Id="MarkItDownService" Title="!(loc.MarkItDownService)" Description="!(loc.MarkItDownServiceDesc)" Level="1" AllowAdvertise="no">
+                        <ComponentRef Id="MarkItDownFiles" />
+                    </Feature>
+                </Feature>
+                <Feature Id="ToolScreenOcr" Title="!(loc.ToolScreenOcr)" Description="!(loc.ToolScreenOcrDesc)" Level="1" AllowAdvertise="no">
+                    <ComponentRef Id="ToolReg_screenOcr" />
+                </Feature>
+                <Feature Id="ToolHeel" Title="!(loc.ToolHeel)" Description="!(loc.ToolHeelDesc)" Level="1" AllowAdvertise="no">
+                    <ComponentRef Id="ToolReg_heel" />
+                </Feature>
+                <Feature Id="ToolEtc" Title="!(loc.ToolEtc)" Description="!(loc.ToolEtcDesc)" Level="1" AllowAdvertise="no">
+                    <ComponentRef Id="ToolReg_etc" />
+                </Feature>
+            </Feature>
+        </FeatureGroup>
+    </Fragment>
+</Wix>

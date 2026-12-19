@@ -12,6 +12,7 @@
   import {
     api,
     converter,
+    markitdown,
     onConvertJobNotice,
     onConvertProgress,
     type ConvertError,
@@ -86,6 +87,10 @@
   const ocrOn = $derived(ocrEnabled && ocrAvailable);
   /** Interruptor de imágenes embebidas: activo solo si el ajuste está activo y el motor disponible. */
   const ocrEmbeddedOn = $derived(ocrEmbedded && ocrAvailable);
+  /** MarkItDown: interruptor guardado y si hay endpoint configurado o servicio local (sin ellos no se intenta). */
+  let markitdownEnabled = $state(true);
+  let markitdownConfigured = $state(false);
+  const markitdownOn = $derived(markitdownEnabled && markitdownConfigured);
   let dragging = $state(false);
   let error = $state<string | null>(null);
   let preview = $state<{ file: string; text: string; truncated: boolean; size: number } | null>(null);
@@ -171,6 +176,8 @@
   const SIMPLE_WARNINGS: Record<string, MessageKey> = {
     encodingLossy: 'converter.warning.encodingLossy',
     ocrUnavailable: 'converter.warning.ocrUnavailable',
+    markitdownUnavailable: 'converter.warning.markitdownUnavailable',
+    markitdownFailed: 'converter.warning.markitdownFailed',
     emlHtmlFailed: 'converter.warning.emlHtmlFailed',
     emlNoBody: 'converter.warning.emlNoBody',
     epubMissingItem: 'converter.warning.epubMissingItem',
@@ -268,6 +275,7 @@
         naming,
         ocrEnabled: ocrOn,
         ocrEmbeddedImages: ocrEmbedded,
+        markitdown: markitdownOn,
       });
       if (out.status === 'needsConfirmation') {
         openRisk({
@@ -437,9 +445,14 @@
     // Los ajustes de OCR se leen aparte: si `state()` falla, el interruptor sigue reflejando el ajuste guardado.
     api
       .getSettings()
-      .then((s) => {
+      .then(async (s) => {
         ocrEnabled = s.converter.ocrEnabled;
         ocrEmbedded = s.converter.ocrEmbeddedImages;
+        markitdownEnabled = s.converter.markitdown.enabled;
+        // Sin dirección propia vale el servicio local del instalador.
+        markitdownConfigured =
+          s.converter.markitdown.endpoint.trim() !== '' ||
+          (await markitdown.localStatus().catch(() => null))?.installed === true;
       })
       .catch((e) => console.error(e));
     unlisten.push(onConvertProgress(upsert));
@@ -521,9 +534,21 @@
           />
         </div>
       {/if}
+      {#if markitdownConfigured}
+        <div class="opt">
+          <span>{t('converter.markitdown')}</span>
+          <Toggle
+            bind:checked={() => markitdownOn, (v) => (markitdownEnabled = v)}
+            label={t('converter.markitdown')}
+          />
+        </div>
+      {/if}
     </section>
     {#if info && !info.ocrAvailable}
       <p class="faint small hint">{t('converter.ocrUnavailable')}</p>
+    {/if}
+    {#if !markitdownConfigured}
+      <p class="faint small hint">{t('converter.markitdownNotConfigured')}</p>
     {/if}
 
     <section class="outrow">
@@ -570,6 +595,11 @@
                     <button class="link" onclick={() => retry(row)}>{t('converter.retry')}</button>
                   {:else if row.state === 'done'}
                     <button class="link" onclick={() => showPreview(row)}>{t('converter.preview')}</button>
+                    {#if row.engine}
+                      <span class="chip">
+                        {t(row.engine === 'markitdown' ? 'converter.engine.markitdown' : 'converter.engine.offline')}
+                      </span>
+                    {/if}
                     {#each chipsOf(row.report) as chip (chip.label)}
                       <span class="chip" class:warn={chip.warn} title={chip.title ?? ''}>{chip.label}</span>
                     {/each}

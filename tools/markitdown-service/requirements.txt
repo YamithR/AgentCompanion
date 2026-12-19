@@ -1,0 +1,4 @@
+# Servicio MarkItDown para AgentCompanion. Sin extras de IA ni de red (audio, YouTube, Azure).
+# >=0.1: la API con StreamInfo. En Python 3.14+ pip no la encuentra (falta onnxruntime) y cae a 0.0.2, que no sirve:
+# use Python 3.10-3.13 (el instalador de AgentCompanion lo resuelve con uv).
+markitdown[pdf,docx,pptx,xlsx,xls,outlook]>=0.1,<0.2

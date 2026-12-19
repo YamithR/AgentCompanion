@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Installer strings in English. Tauri adds the missing defaults (TauriLanguage, TauriCodepage…). -->
+<WixLocalization Culture="en-US" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="ToolsFeature">Tools</String>
+  <String Id="ToolsFeatureDesc">Choose the tools you want to use. They can be turned on or off later in Settings › Tools.</String>
+  <String Id="ToolClipNotesDesc">Quick notes in a folder of text files.</String>
+  <String Id="ToolTranslator">Translator</String>
+  <String Id="ToolTranslatorDesc">Translator with an offline engine and selection translation.</String>
+  <String Id="ToolConverter">Markdown converter</String>
+  <String Id="ToolConverterDesc">Converts documents to Markdown with local OCR.</String>
+  <String Id="MarkItDownService">MarkItDown service (~150 MB download)</String>
+  <String Id="MarkItDownServiceDesc">Installs Python 3.12 and Microsoft MarkItDown for better conversions. Needs Internet during setup; if it fails, the converter uses the offline engine.</String>
+  <String Id="MarkItDownProgress">Setting up the MarkItDown service (downloading Python and dependencies)…</String>
+  <String Id="ToolScreenOcr">Screen OCR</String>
+  <String Id="ToolScreenOcrDesc">Copies the text of a screen area.</String>
+  <String Id="ToolHeel">Heel by manometer</String>
+  <String Id="ToolHeelDesc">Ship heel from U-tube manometer readings.</String>
+  <String Id="ToolEtc">ETC calculator</String>
+  <String Id="ToolEtcDesc">Estimated completion, intermediate, unberthing and underwater inspection times.</String>
+</WixLocalization>

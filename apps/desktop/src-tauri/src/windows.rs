@@ -1,6 +1,8 @@
 //! Ventanas: ClipNotes, Traductor y Convertidor se crean ocultas la primera vez y se ocultan al cerrarlas
-//! (conservan su estado); Configuración y Acerca de se destruyen al cerrarlas. Cerrar una ventana nunca
-//! termina la app.
+//! (conservan su estado); Configuración y Acerca de se destruyen al cerrarlas. Escora y ETC son pop-ups
+//! flotantes como ClipNotes (sin marco, siempre encima, se ocultan al perder el foco salvo con la chincheta;
+//! ver `popup.rs`). Las ventanas de herramientas desactivadas (`tools.rs`) no se abren. Cerrar una ventana
+//! nunca termina la app.
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,8 @@ pub enum WindowKind {
     ClipNotes,
     Translator,
     Converter,
+    Heel,
+    Etc,
     Settings,
     About,
 }
@@ -42,6 +46,8 @@ impl WindowKind {
             WindowKind::ClipNotes => "clipnotes",
             WindowKind::Translator => "translator",
             WindowKind::Converter => "converter",
+            WindowKind::Heel => "heel",
+            WindowKind::Etc => "etc",
             WindowKind::Settings => "settings",
             WindowKind::About => "about",
         }
@@ -52,24 +58,28 @@ impl WindowKind {
             "clipnotes" => WindowKind::ClipNotes,
             "translator" => WindowKind::Translator,
             "converter" => WindowKind::Converter,
+            "heel" => WindowKind::Heel,
+            "etc" => WindowKind::Etc,
             "settings" => WindowKind::Settings,
             "about" => WindowKind::About,
             _ => return None,
         })
     }
 
-    /// Ventanas precreadas: se ocultan en vez de destruirse.
+    /// Ventanas precreadas: se ocultan en vez de destruirse (conservan lo que el usuario escribió).
     pub fn is_persistent(self) -> bool {
         matches!(
             self,
-            WindowKind::ClipNotes | WindowKind::Translator | WindowKind::Converter
+            WindowKind::ClipNotes | WindowKind::Translator | WindowKind::Converter | WindowKind::Heel | WindowKind::Etc
         )
     }
 
-    pub const ALL: [WindowKind; 5] = [
+    pub const ALL: [WindowKind; 7] = [
         WindowKind::ClipNotes,
         WindowKind::Translator,
         WindowKind::Converter,
+        WindowKind::Heel,
+        WindowKind::Etc,
         WindowKind::Settings,
         WindowKind::About,
     ];
@@ -80,6 +90,10 @@ impl WindowKind {
             (WindowKind::ClipNotes, _) => "ClipNotes",
             (WindowKind::Translator, UiLanguage::Es) => "AgentCompanion — Traductor",
             (WindowKind::Translator, UiLanguage::En) => "AgentCompanion — Translator",
+            (WindowKind::Heel, UiLanguage::Es) => "AgentCompanion — Escora por manómetro",
+            (WindowKind::Heel, UiLanguage::En) => "AgentCompanion — Heel from manometer",
+            (WindowKind::Etc, UiLanguage::Es) => "AgentCompanion — Calculadora ETC",
+            (WindowKind::Etc, UiLanguage::En) => "AgentCompanion — ETC calculator",
             (WindowKind::Converter, UiLanguage::Es) => "AgentCompanion — Convertidor a Markdown",
             (WindowKind::Converter, UiLanguage::En) => "AgentCompanion — Markdown converter",
             (WindowKind::Settings, UiLanguage::Es) => "AgentCompanion — Configuración",
@@ -149,6 +163,25 @@ fn build(app: &AppHandle, kind: WindowKind, fragment: Option<&str>) -> tauri::Re
                 .center()
         }
         WindowKind::Converter => base.inner_size(760.0, 540.0).min_inner_size(560.0, 400.0).center(),
+        // Pop-ups flotantes como ClipNotes (ver `popup.rs`): sin marco, fuera de la barra de tareas,
+        // siempre encima; se colocan al mostrarlos.
+        WindowKind::Heel | WindowKind::Etc => {
+            let (w, h, min_w, min_h) = if kind == WindowKind::Heel {
+                (760.0, 500.0, 600.0, 420.0)
+            } else {
+                (620.0, 640.0, 480.0, 480.0)
+            };
+            base.browser_accelerator_keys(false)
+                .inner_size(w, h)
+                .min_inner_size(min_w, min_h)
+                .decorations(false)
+                .skip_taskbar(true)
+                .always_on_top(true)
+                .visible(false)
+                .focused(false)
+                .maximizable(false)
+                .minimizable(false)
+        }
         WindowKind::Settings => base.inner_size(900.0, 640.0).min_inner_size(720.0, 480.0).center(),
         WindowKind::About => base
             .inner_size(480.0, 460.0)
@@ -200,12 +233,20 @@ pub fn precreate(app: &AppHandle) {
 
 /// Muestra y enfoca una ventana (la crea si hace falta).
 pub fn show(app: &AppHandle, kind: WindowKind) {
+    if !crate::tools::window_enabled(app, kind) {
+        tracing::info!(window = kind.label(), "herramienta desactivada: no se abre");
+        return;
+    }
     if kind == WindowKind::ClipNotes {
         show_clipnotes(app);
         return;
     }
     if kind == WindowKind::Translator {
         crate::translator::show(app);
+        return;
+    }
+    if crate::popup::is_popup(kind) {
+        crate::popup::show(app, kind);
         return;
     }
     match get_or_create(app, kind) {
@@ -355,6 +396,7 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                 }
             }
         }
+        WindowEvent::Focused(false) if crate::popup::is_popup(kind) => crate::popup::on_blur(window, kind),
         WindowEvent::Destroyed if kind == WindowKind::Settings => {
             // Si se cerró en mitad de una captura de atajo, reactivar los atajos.
             let app = window.app_handle();

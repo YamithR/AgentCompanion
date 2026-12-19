@@ -20,7 +20,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
 name = "ac-clipnotes"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ac-core",
  "anyhow",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "ac-convert"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ac-core",
  "ac-ocr",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "ac-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -70,8 +70,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-marine"
+version = "0.6.0"
+dependencies = [
+ "ac-core",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ac-markitdown"
+version = "0.6.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-ocr"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -80,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "ac-screen"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -88,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "ac-selection"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -100,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "ac-translate"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ac-core",
  "anyhow",
@@ -124,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "ac-winocr"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "png",
  "thiserror 2.0.21",
@@ -134,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "ac-worker"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "ac-core",
@@ -156,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "ac-workerhost"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -175,11 +196,13 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentcompanion"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ac-clipnotes",
  "ac-convert",
  "ac-core",
+ "ac-marine",
+ "ac-markitdown",
  "ac-screen",
  "ac-selection",
  "ac-translate",
@@ -2023,6 +2046,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -4132,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "ocr-bench"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "ac-winocr",
@@ -4918,6 +4942,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -7782,7 +7807,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "flate2",

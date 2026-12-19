@@ -63,6 +63,8 @@ pub fn normalize(s: &mut Settings) {
             HotkeyAction::Translator => &mut s.hotkeys.translator,
             HotkeyAction::ScreenOcr => &mut s.hotkeys.screen_ocr,
             HotkeyAction::Converter => &mut s.hotkeys.converter,
+            HotkeyAction::Heel => &mut s.hotkeys.heel,
+            HotkeyAction::Etc => &mut s.hotkeys.etc,
         };
         if let Ok(c) = hotkeys::normalize(slot) {
             *slot = c.unwrap_or_default();
@@ -135,6 +137,22 @@ fn validate_rest(s: &Settings) -> Result<(), FieldError> {
         && !out.is_absolute()
     {
         return Err(err("converter.outputDir", "notAbsolute"));
+    }
+    if ac_markitdown::normalize_endpoint(&s.converter.markitdown.endpoint).is_err() {
+        return Err(err("converter.markitdown.endpoint", "invalidUrl"));
+    }
+    validate_marine(s)
+}
+
+/// Parámetros de las herramientas marinas. Las mismas reglas que aplica el cálculo ([`ac_marine`]), para que
+/// un valor no válido se rechace al guardar y no al calcular.
+fn validate_marine(s: &Settings) -> Result<(), FieldError> {
+    if ac_marine::validate_etc_params(&s.marine.etc).is_err() {
+        return Err(err("marine.etc", "outOfRange"));
+    }
+    let d = s.marine.heel.default_distance_cm;
+    if !d.is_finite() || d <= 0.0 || d > 100_000.0 {
+        return Err(err("marine.heel.defaultDistanceCm", "outOfRange"));
     }
     Ok(())
 }

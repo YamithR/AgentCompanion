@@ -7,10 +7,15 @@ pub mod clipnotes;
 pub mod commands;
 pub mod converter;
 pub mod hotkeys;
+pub mod marine;
+pub mod markitdown;
+pub mod markitdown_service;
 pub mod offline;
+pub mod popup;
 pub mod screen_ocr;
 pub mod state;
 pub mod system;
+pub mod tools;
 pub mod translator;
 pub mod tray;
 pub mod validate;
@@ -43,12 +48,18 @@ fn on_hotkey(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
     };
     let Some(action) = action else { return };
     tracing::debug!(%action, "atajo pulsado");
+    // Los atajos de herramientas desactivadas no se registran; esto cubre una carrera al guardar.
+    if !tools::Tool::for_action(action).enabled(&app.state::<AppState>().store.get().tools) {
+        return;
+    }
     match action {
         HotkeyAction::ClipNotes => windows::toggle_clipnotes(app),
         HotkeyAction::Translator => translator::toggle(app),
         HotkeyAction::TranslateSelection => translator::translate_selection(app),
         HotkeyAction::ScreenOcr => screen_ocr::start(app),
         HotkeyAction::Converter => windows::show(app, WindowKind::Converter),
+        HotkeyAction::Heel => popup::toggle(app, WindowKind::Heel),
+        HotkeyAction::Etc => popup::toggle(app, WindowKind::Etc),
     }
 }
 
@@ -90,6 +101,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     // Antes de precrear ventanas: la del traductor lee su tamaño de este estado.
     translator::init(&handle);
+    markitdown_service::init(
+        handle
+            .state::<AppState>()
+            .paths
+            .logs_dir()
+            .join("markitdown-service.log"),
+    );
     converter::init(&handle);
     screen_ocr::init(&handle);
     tray::create(&handle)?;
@@ -143,6 +161,8 @@ pub fn run() {
         }
     };
     import_legacy_once(&store);
+    // Selección de herramientas del instalador (antes de crear bandeja y atajos).
+    tools::sync_installer(&store);
 
     let app = tauri::Builder::default()
         // single-instance SIEMPRE primero: una segunda instancia sale y enfoca la existente.
@@ -162,6 +182,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(clipnotes::ClipNotesState::new(&store.get().clipnotes))
         .manage(AppState::new(store, paths))
+        .manage(popup::PopupState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::save_settings,
@@ -212,6 +233,15 @@ pub fn run() {
             screen_ocr::screen_ocr_run,
             screen_ocr::screen_overlay_cancel,
             screen_ocr::screen_overlay_touch,
+            marine::marine_heel,
+            marine::marine_etc,
+            marine::marine_settings,
+            marine::marine_save_etc,
+            marine::marine_save_heel,
+            markitdown::markitdown_probe,
+            markitdown_service::markitdown_local_status,
+            popup::popup_set_pinned,
+            popup::popup_pinned,
         ])
         .setup(setup)
         .on_window_event(windows::on_window_event)
@@ -232,6 +262,7 @@ pub fn run() {
             tracing::info!("AgentCompanion terminando");
             translator::shutdown(app);
             converter::shutdown(app);
+            markitdown_service::stop();
             screen_ocr::shutdown(app);
             if let Ok(mut g) = LOG_GUARD.lock() {
                 g.take();
